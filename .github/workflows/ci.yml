@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The host tests compare against an old commit and skip that check without it.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Decision core tests
+        run: make -C host_tests run
+
+      - name: HomeKit storage tests
+        run: make -C host_tests/storage run
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.platformio
+          key: platformio-${{ runner.os }}-${{ hashFiles('platformio.ini', 'requirements.txt') }}
+
+      - name: Install PlatformIO
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install -r requirements.txt
+
+      - name: Build all firmware variants
+        run: |
+          cp src/config.h.example src/config.h
+          .venv/bin/pio run -e d1_mini -e d1_mini_fake -e d1_mini_hklog
