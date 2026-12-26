@@ -11,6 +11,15 @@ int hk_log_enabled = 0;
 
 static byte sector[SPI_FLASH_SECTOR_SIZE];
 
+long fake_flash_budget = -1;
+int  fake_flash_writes = 0, fake_flash_erases = 0;
+
+static int spend(void) {
+    if (fake_flash_budget == 0) return 0;
+    if (fake_flash_budget > 0) fake_flash_budget--;
+    return 1;
+}
+
 uint32_t fake_flash_base(void) {
     return (uint32_t) (&_EEPROM_start) - 0x40200000;
 }
@@ -46,12 +55,18 @@ int fake_spi_flash_write(uint32_t addr, const void *buf, size_t size) {
     size_t off;
     if (!in_range(addr, size, &off)) return -1;
     const byte *src = (const byte *) buf;
-    for (size_t i = 0; i < size; i++) sector[off + i] &= src[i];
+    fake_flash_writes++;
+    for (size_t i = 0; i < size; i++) {
+        if (!spend()) return -1;
+        sector[off + i] &= src[i];
+    }
     return 0;
 }
 
 int fake_spi_flash_erase_sector(uint32_t sector_idx) {
     (void) sector_idx;
+    if (!spend()) return -1;
+    fake_flash_erases++;
     fake_flash_erase_all();
     return 0;
 }

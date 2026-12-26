@@ -2572,6 +2572,7 @@ void homekit_server_on_pairings(client_context_t *context, const byte *data, siz
 				free(pairing_public_key);
 				free(device_identifier);
 				send_tlv_error_response(context, 2, TLVError_Unknown);
+				break;
 			}
 
 			if (pairing_public_key_size != tlv_device_public_key->size
@@ -2582,6 +2583,7 @@ void homekit_server_on_pairings(client_context_t *context, const byte *data, siz
 				free(pairing_public_key);
 				free(device_identifier);
 				send_tlv_error_response(context, 2, TLVError_Unknown);
+				break;
 			}
 
 			free(pairing_public_key);
