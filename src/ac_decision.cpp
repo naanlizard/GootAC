@@ -252,6 +252,7 @@ AcReport track_report(CommandTrack& t, const AcSetting& report, uint32_t now_ms)
     return REPORT_STEADY;
   }
   if (!moved) return REPORT_STEADY;
+  t.sent = report;  // or a press back to the old command would look like ours
   t.state = CMD_SETTLED;
   return REPORT_EXTERNAL;
 }
@@ -333,11 +334,12 @@ StepResult control_step(ControlState& s, const DecisionInput& in, bool user_writ
 }
 
 AcReport control_report(ControlState& s, const AcSetting& report, uint32_t now_ms,
-                        uint8_t& active, uint8_t& target_mode) {
+                        uint8_t& active, uint8_t& target_mode, uint8_t& dehumidifier) {
   const AcReport kind = track_report(s.track, report, now_ms);
   if (kind != REPORT_EXTERNAL) return kind;
   comp_gate_observe_external(s.gate, comp_sig(report.power, report.mode), now_ms);
   active = report.power ? 1 : 0;
+  if (!report.power) dehumidifier = 0;  // OFF means off, also in humid air
   // An off unit still reports its old mode, Smart Auto keeps its own, and FAN
   // and DRY look like the firmware's own idle band: none of these is intent.
   if (report.power && target_mode != HK_TARGET_AUTO) {

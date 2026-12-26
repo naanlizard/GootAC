@@ -144,7 +144,7 @@ enum CommandState : uint8_t {
 
 struct CommandTrack {
   AcSetting last;               // newest report
-  AcSetting sent;               // newest command
+  AcSetting sent;               // newest command, or the press that replaced it
   AcSetting prev;               // what the AC may still report while `sent` is pending
   uint32_t  since = 0;          // when `sent` last went out
   uint8_t   repeats = 0;
@@ -198,4 +198,4 @@ StepResult control_step(ControlState& s, const DecisionInput& in, bool user_writ
                         DecisionOutput& out);
 // One settings packet. On REPORT_EXTERNAL the saved target follows the remote.
 AcReport control_report(ControlState& s, const AcSetting& report, uint32_t now_ms,
-                        uint8_t& active, uint8_t& target_mode);
+                        uint8_t& active, uint8_t& target_mode, uint8_t& dehumidifier);

@@ -411,25 +411,26 @@ void set_dehumidifier_threshold(homekit_value_t value) {
 // Initialization & Loop
 // ----------------------------------------------------
 
+static void publish(homekit_characteristic_t &cha, uint8_t value) {
+  if (cha.value.uint8_value == value) return;
+  cha.value.uint8_value = value;
+  homekit_characteristic_notify(&cha, cha.value);
+}
+
 static void on_settings_report() {
-  const uint8_t was_active = currentState.active, was_mode = currentState.target_mode;
   const AcReport kind =
       control_report(g_ctl, to_setting(hp->getSettings()), millis(),
-                     currentState.active, currentState.target_mode);
+                     currentState.active, currentState.target_mode,
+                     currentState.dehumidifier);
   store_boot_record();
 
   if (kind == REPORT_CONFIRMED) {
     GLOG_TRACE("MITSUBISHI", "Command confirmed by the AC");
   } else if (kind == REPORT_EXTERNAL) {
     GLOG_INFO("MITSUBISHI", "External interaction detected! Syncing Intent...");
-    if (currentState.active != was_active) {
-      cha_ac_active.value.uint8_value = currentState.active;
-      homekit_characteristic_notify(&cha_ac_active, cha_ac_active.value);
-    }
-    if (currentState.target_mode != was_mode) {
-      cha_ac_target_state.value.uint8_value = currentState.target_mode;
-      homekit_characteristic_notify(&cha_ac_target_state, cha_ac_target_state.value);
-    }
+    publish(cha_ac_active, currentState.active);
+    publish(cha_ac_target_state, currentState.target_mode);
+    publish(cha_dehumidifier_active, currentState.dehumidifier);
     save_target_state();
   }
   ac_controller_sync_from_ac();
@@ -700,11 +701,7 @@ void ac_controller_sync_from_ac() {
   uint8_t dehum_state = 0; // 0 = Inactive (service off)
   if (cha_dehumidifier_active.value.uint8_value == 1)
     dehum_state = (ac.power && ac.mode == MODE_IDX_DRY) ? 3 : 1;
-  if (cha_dehumidifier_current_state.value.uint8_value != dehum_state) {
-    cha_dehumidifier_current_state.value.uint8_value = dehum_state;
-    homekit_characteristic_notify(&cha_dehumidifier_current_state,
-                                  cha_dehumidifier_current_state.value);
-  }
+  publish(cha_dehumidifier_current_state, dehum_state);
 
   // 4. Update StatusFault on the HeaterCooler service. The AC raises
   // bit 3 of 0x09 status flags when another indoor unit on the same

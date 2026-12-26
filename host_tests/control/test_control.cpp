@@ -37,6 +37,7 @@ struct SimAc {
   bool half_degrees = true;
   uint32_t lag = 0;           // time until a SET shows in the settings packet
   uint32_t mode_lag = 0;      // the same, but power shows at once
+  int mute = 0;               // settings requests to leave unanswered
   int sets = 0;               // SETs received
   bool seen_mode[5] = {};     // modes ever commanded while on
 
@@ -76,6 +77,7 @@ private:
     }
     d[0] = p[5];
     if (p[5] == 0x02) {
+      if (mute > 0) { mute--; return; }
       d[3] = power;
       d[4] = MODE_BYTE[mode];
       d[5] = (uint8_t)(31 - (int)temp);
@@ -121,7 +123,7 @@ struct Head {
   BootRecord rtc = {0xDEADBEEF, 0x12345678};
   uint8_t active = 1, target_mode = HK_TARGET_AUTO;  // the saved setting
   float heat = 20.0f, cool = 26.0f;
-  bool dehumidify = false;
+  uint8_t dehumidify = 0;
   float humidity = 0.0f;
   int external = 0;
 
@@ -143,7 +145,7 @@ struct Head {
     rtc = boot_record(ctl.track);
     hp->setSettingsChangedCallback([this]() {
       const AcReport kind =
-          control_report(ctl, setting(hp->getSettings()), g_now, active, target_mode);
+          control_report(ctl, setting(hp->getSettings()), g_now, active, target_mode, dehumidify);
       if (kind == REPORT_EXTERNAL) external++;
       rtc = boot_record(ctl.track);
     });
@@ -241,17 +243,24 @@ static void refusal_raises_a_fault() {
 static void remote_press_is_adopted() {
   Head h;
   h.target_mode = HK_TARGET_HEAT;
+  h.dehumidify = 1;
   h.ac.room = 18.0f;
   settle(h);
   CHECK(h.ac.mode == MODE_IDX_HEAT);
   h.ac.press(true, MODE_IDX_COOL);
   h.run(20 * SECOND);
   CHECK(h.external == 1 && h.active == 1 && h.target_mode == HK_TARGET_COOL);
+  CHECK(h.dehumidify == 1);
 
-  h.ac.press(false, MODE_IDX_COOL);
+  // Back to what the firmware last commanded: still a press.
+  h.ac.press(true, MODE_IDX_HEAT);
+  h.run(20 * SECOND);
+  CHECK(h.external == 2 && h.target_mode == HK_TARGET_HEAT);
+
+  h.ac.press(false, MODE_IDX_HEAT);
   h.run(20 * MINUTE);
-  CHECK(h.external == 2 && h.active == 0 && !h.ac.power);
-  CHECK(h.target_mode == HK_TARGET_COOL);
+  CHECK(h.external == 3 && h.active == 0 && !h.ac.power);
+  CHECK(h.target_mode == HK_TARGET_HEAT && h.dehumidify == 0);
 }
 
 static void remote_press_beats_a_lost_command() {
@@ -430,7 +439,7 @@ static void first_update_keeps_the_dwell() {
 static void drying_does_not_switch_the_accessory_on() {
   Head h;
   h.active = 0;
-  h.dehumidify = true;
+  h.dehumidify = 1;
   h.humidity = 70.0f;
   settle(h);
   CHECK(h.ac.power && h.ac.mode == MODE_IDX_DRY);
@@ -439,6 +448,86 @@ static void drying_does_not_switch_the_accessory_on() {
   h.boot(false);
   h.run(6 * MINUTE);
   CHECK(h.active == 0 && h.external == 0 && h.ac.mode == MODE_IDX_DRY);
+}
+
+static void remote_off_stops_the_dehumidifier() {
+  const struct { uint8_t active; float room; uint8_t mode; } cases[] = {
+      {0, 22.0f, MODE_IDX_DRY},   // dehumidifier alone
+      {1, 22.0f, MODE_IDX_DRY},   // idle band, quiet fan
+      {1, 25.0f, MODE_IDX_FAN},   // idle band, the fan still runs
+      {1, 28.0f, MODE_IDX_COOL},
+  };
+  for (const auto &c : cases) {
+    Head h;
+    h.active = c.active;
+    h.dehumidify = 1;
+    h.humidity = 70.0f;
+    h.ac.room = c.room;
+    settle(h);
+    CHECK(h.ac.power && h.ac.mode == c.mode);
+    h.ac.press(false, c.mode);
+    h.run(20 * MINUTE);
+    CHECK(!h.ac.power && h.external == 1);
+    CHECK(h.active == 0 && h.dehumidify == 0);
+  }
+}
+
+static void remote_on_then_off_stays_off() {
+  Head h;
+  h.active = 0;
+  h.dehumidify = 1;
+  h.humidity = 40.0f;
+  settle(h);
+  CHECK(!h.ac.power);
+  h.ac.press(true, MODE_IDX_COOL);
+  h.run(MINUTE);
+  CHECK(h.active == 1);
+  h.ac.press(false, MODE_IDX_COOL);
+  h.run(MINUTE);
+  CHECK(h.external == 2 && h.active == 0 && h.dehumidify == 0);
+  h.humidity = 70.0f;
+  h.run(20 * MINUTE);
+  CHECK(!h.ac.power && h.active == 0);
+}
+
+static void own_off_keeps_the_dehumidifier_switch() {
+  Head h;
+  h.active = 0;
+  h.dehumidify = 1;
+  h.humidity = 70.0f;
+  settle(h);
+  CHECK(h.ac.power && h.ac.mode == MODE_IDX_DRY);
+
+  // Dry air: once the OFF itself is lost, once the reports about it.
+  for (const bool lost : {true, false}) {
+    h.humidity = 40.0f;
+    if (lost) h.ac.lose = 1;
+    else h.ac.mute = 3;
+    h.run(6 * MINUTE);
+    CHECK(!h.ac.power && h.dehumidify == 1 && h.external == 0);
+    h.humidity = 70.0f;
+    h.run(6 * MINUTE);
+    CHECK(h.ac.power && h.ac.mode == MODE_IDX_DRY);
+  }
+
+  // A reboot forgets the humidity until the next push.
+  h.boot(false);
+  h.humidity = 0.0f;
+  h.run(6 * MINUTE);
+  CHECK(!h.ac.power && h.active == 0 && h.dehumidify == 1 && h.external == 0);
+  h.humidity = 70.0f;
+  h.run(6 * MINUTE);
+  CHECK(h.ac.power && h.ac.mode == MODE_IDX_DRY);
+
+  // Power cut: the head comes back off.
+  h.ac.press(false, MODE_IDX_DRY);
+  h.boot(true);
+  h.humidity = 0.0f;
+  h.run(2 * MINUTE);
+  CHECK(!h.ac.power && h.dehumidify == 1 && h.external == 0);
+  h.humidity = 70.0f;
+  h.run(6 * MINUTE);
+  CHECK(h.ac.power && h.ac.mode == MODE_IDX_DRY && h.active == 0);
 }
 
 static void heat_chosen_while_off_survives() {
@@ -547,6 +636,9 @@ int main() {
   remote_press_during_a_reboot_is_adopted();
   first_update_keeps_the_dwell();
   drying_does_not_switch_the_accessory_on();
+  remote_off_stops_the_dehumidifier();
+  remote_on_then_off_stays_off();
+  own_off_keeps_the_dehumidifier_switch();
   heat_chosen_while_off_survives();
   bad_reading_changes_nothing();
   bad_reading_at_boot();
