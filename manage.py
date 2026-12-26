@@ -1,12 +1,17 @@
 #!/usr/bin/env python3
 import click
+import http.client
+import shlex
 import subprocess
 import time
 import re
 import serial.tools.list_ports
 import os
+import urllib.request
 
 from zeroconf import Zeroconf, ServiceBrowser
+
+from git_commit import git_commit
 
 # --- GLOBAL CONFIGURATION ---
 # These variables control how manage.py filters and identifies devices
@@ -14,6 +19,15 @@ DISCOVERY_PROJECT_NAME = "GootAC"         # Must match 'project' TXT record in f
 HOSTNAME_PREFIX = "GootAC-"              # Must match the hostname derivation in src/main.cpp
 DISCOVERY_TIMEOUT = 20                   # How long to listen for mDNS (seconds)
 MDNS_SERVICE_TYPE = "_arduino._tcp.local." # Primary mDNS service to browse
+
+# Checks after an update (seconds)
+HTTP_TIMEOUT = 10
+POLL_EVERY = 10
+WELL_WITHIN = 180                        # Time to come back after the flash
+WATCH_FOR = 300                          # Then no further restart for this long
+UPDATE_LOG_DIR = "update-logs"           # Must stay git-ignored: a unit's log names the Wi-Fi network
+# The last firmware that does not report its commit
+LAST_COMMIT_WITHOUT_LABEL, ITS_VERSION = "2658501", "1.48"
 
 
 # TXT Record Keys (must match src/main.cpp)
@@ -90,19 +104,23 @@ class GootACDiscovery:
         return sorted(self.devices, key=lambda d: (d['type'], d['name']))
 
 def get_config_details():
-    """Extract FW_VERSION and DEVICE_NAME from src/config.h"""
+    """Extract FW_VERSION from src/version.h and DEVICE_NAME from src/config.h"""
     details = {"version": "0.0.0", "device_name": "GootAC"}
-    try:
-        if os.path.exists("src/config.h"):
-            with open("src/config.h", "r") as f:
-                content = f.read()
-                v_match = re.search(r'#define\s+FW_VERSION\s+"([^"]+)"', content)
-                d_match = re.search(r'#define\s+DEVICE_NAME\s+"([^"]+)"', content)
-                if v_match: details["version"] = v_match.group(1)
-                if d_match: details["device_name"] = d_match.group(1)
-    except Exception:
-        pass
+    for key, path, define in [("version", "src/version.h", "FW_VERSION"),
+                              ("device_name", "src/config.h", "DEVICE_NAME")]:
+        try:
+            with open(path, "r") as f:
+                match = re.search(rf'#define\s+{define}\s+"([^"]+)"', f.read())
+                if match: details[key] = match.group(1)
+        except OSError:
+            pass
     return details
+
+def has_placeholder_wifi():
+    """True while src/config.h still has the Wi-Fi settings of the example"""
+    with open("src/config.h", "r") as f:
+        content = f.read()
+    return 'YOUR_SSID' in content or 'YOUR_PASSWORD' in content
 
 def update_config_device_name(new_name):
     """Overwrite DEVICE_NAME in src/config.h"""
@@ -197,6 +215,155 @@ def discover_all_devices(timeout=DISCOVERY_TIMEOUT):
     discovery.scan(timeout)
     return discovery.get_devices()
 
+def http_get(address, path):
+    """Body of a page of the unit, or None if it does not answer"""
+    try:
+        with urllib.request.urlopen(f"http://{address}{path}", timeout=HTTP_TIMEOUT) as response:
+            return response.read().decode("utf-8", "replace")
+    except (OSError, http.client.HTTPException):
+        return None
+
+def read_metrics(address):
+    """What the update checks need from /metrics, or None if no GootAC unit answers"""
+    asked_at = time.monotonic()
+    body = http_get(address, "/metrics")
+    info = re.search(r'^gootac_info\{(.*)\} 1$', body or "", re.MULTILINE)
+    if not info:
+        return None
+    labels = dict(re.findall(r'(\w+)="([^"]*)"', info.group(1)))
+    values = dict(re.findall(r'^(\w+) (\S+)$', body, re.MULTILINE))
+    uptime = int(values["gootac_uptime_seconds"])
+    return {
+        "body": body,
+        "version": labels["version"],
+        "commit": labels.get("commit"),
+        "room": labels["device"],
+        # The boot was between these two: uptime is in whole seconds and the answer
+        # can be slow. One more second allows for clock drift.
+        "boot_earliest": asked_at - uptime - 2,
+        "boot_latest": time.monotonic() - uptime,
+        "ac_connected": values["gootac_ac_connected"] == "1",
+        "paired": values["gootac_homekit_paired"] == "1",
+        "clients": int(values["gootac_homekit_clients"]),
+        "heap": values["gootac_free_heap_bytes"],
+    }
+
+def unit_problem(now, room, version, commit, flashed_at):
+    """What is wrong with a unit after the flash, or None"""
+    if now is None:
+        return "it does not answer"
+    checks = [
+        (now["boot_earliest"] > flashed_at, "it has not restarted"),
+        (now["version"] == version, f"it runs version {now['version']}, not {version}"),
+        (now["commit"] == commit, f"it runs commit {now['commit']}, not {commit}"),
+        (now["room"] == room, f"it calls itself {now['room']}, not {room}"),
+        (now["ac_connected"], "it has no connection to the AC"),
+        (now["paired"], "it is not paired with Apple Home"),
+    ]
+    return ", ".join(text for ok, text in checks if not ok) or None
+
+def watch_unit(address, room, version, commit, flashed_at):
+    """Wait until the unit is well, then see that it does not restart. Returns (metrics, problem)"""
+    def wait_until_well(seconds):
+        deadline = time.monotonic() + seconds
+        while True:
+            now = read_metrics(address)
+            problem = unit_problem(now, room, version, commit, flashed_at)
+            if not problem or time.monotonic() >= deadline:
+                return now, problem
+            time.sleep(POLL_EVERY)
+
+    click.echo(f"[*] Waiting up to {WELL_WITHIN // 60} minutes for {room} to come back...")
+    first, problem = wait_until_well(WELL_WITHIN)
+    if problem:
+        return first, problem
+    click.echo(f"[*] {room} is back. Checking again in {WATCH_FOR // 60} minutes...")
+    time.sleep(WATCH_FOR)
+    now, problem = wait_until_well(3 * POLL_EVERY)
+    if now and now["boot_earliest"] > first["boot_latest"]:
+        problem = "it restarted again"
+    return now, problem
+
+def flash_unit(address, room):
+    """Build for this room and upload. Returns (time before the upload, success)"""
+    original_name = get_config_details()["device_name"]
+    try:
+        if room != original_name:
+            click.echo(f"[*] Temporarily setting DEVICE_NAME to: {room}")
+            if not update_config_device_name(room):
+                raise click.ClickException("src/config.h could not be changed. Nothing was flashed.")
+        click.echo("[*] Performing clean build...")
+        run_pio_command(["clean"])
+        if not run_pio_command(["buildprog"]):
+            raise click.ClickException(f"The build for {room} failed. This unit was not flashed.")
+        flashed_at = time.monotonic()
+        return flashed_at, run_pio_command(["upload"], port=address)
+    finally:
+        if room != original_name:
+            click.echo(f"[*] Restoring DEVICE_NAME to: {original_name}")
+            update_config_device_name(original_name)
+
+def stop_update(address, room, before, reason):
+    """Save what the unit says, print the way back, and end the whole run"""
+    folder = os.path.join(UPDATE_LOG_DIR, time.strftime("%Y%m%d-%H%M%S-") + re.sub(r'\W', '-', room))
+    os.makedirs(folder)
+    pages = {"metrics-before.txt": before["body"],
+             "metrics-after.txt": http_get(address, "/metrics"),
+             "log.txt": http_get(address, "/log")}
+    for filename, text in pages.items():
+        if text is None:
+            click.echo(f"[!] No {filename}: the unit does not answer.")
+        else:
+            with open(os.path.join(folder, filename), "w") as f:
+                f.write(text)
+    click.echo(f"[*] Saved in {folder}/")
+
+    config = ["#undef DEVICE_NAME", f'#define DEVICE_NAME "{room}"']
+    if before["commit"]:
+        commit = before["commit"].removesuffix("-dirty")
+        if commit != before["commit"]:
+            click.echo("[!] The old firmware also had uncommitted changes. They are not in this commit.")
+    else:
+        commit = LAST_COMMIT_WITHOUT_LABEL
+        config.append(f'#define FW_VERSION "{ITS_VERSION}"')
+        click.echo(f"[!] The old firmware is version {before['version']} and did not report its commit.")
+        click.echo(f"[!] The commands below flash {commit}, version {ITS_VERSION}, the last one without that report.")
+    checkout = f"../GootAC-{commit}"
+    click.echo(f"[*] To flash the previous firmware on {room}:")
+    click.echo(f"    git worktree add --detach {checkout} {commit}")
+    click.echo(f"    {{ cat src/config.h; printf '\\n%s\\n' {shlex.join(config)}; }} > {checkout}/src/config.h")
+    click.echo(f"    pio run -d {checkout} -e d1_mini -t upload --upload-port {address}")
+    raise click.ClickException(f"Stopped at {room}: {reason}. No other unit was touched after it.")
+
+def update_unit(address, room, version, commit):
+    """Check, flash and watch one unit. Returns its metrics from before"""
+    before = read_metrics(address)
+    if before is None:
+        raise click.ClickException(f"No GootAC unit answers at {address}. {room} was not flashed.")
+    if before["room"] != room:
+        raise click.ClickException(f"The unit at {address} calls itself {before['room']}, not {room}. It was not flashed.")
+    if not before["ac_connected"]:
+        raise click.ClickException(f"{room} has no connection to its AC already before the update. It was not flashed.")
+    if not before["paired"]:
+        raise click.ClickException(f"{room} is not paired with Apple Home. Pair it first. It was not flashed.")
+
+    flashed_at, uploaded = flash_unit(address, room)
+    if uploaded:
+        after, problem = watch_unit(address, room, version, commit, flashed_at)
+    else:
+        after, problem = read_metrics(address), "the upload failed"
+    if after:
+        click.echo(f"[*] {room}: free heap {before['heap']} -> {after['heap']} bytes, "
+                   f"HomeKit clients {before['clients']} -> {after['clients']}")
+    if problem:
+        stop_update(address, room, before, problem)
+    if before["clients"] and not after["clients"]:
+        click.echo(f"[!] Apple Home was connected to {room} before the update and is not now.")
+        if not click.confirm(f"[?] Does {room} work in Apple Home?", default=False):
+            stop_update(address, room, before, "Apple Home is not connected")
+    click.echo(click.style(f"[+] {room} runs {version} ({commit})", fg='green', bold=True))
+    return before
+
 @click.group()
 def cli():
     """GootAC - Mitsubishi HomeKit Controller Management Utility"""
@@ -211,15 +378,23 @@ def list(timeout):
     display_devices_table(devices, title="Network & Serial Devices")
 
 @cli.command()
-@click.option('--all', is_flag=True, help='Update all devices found')
+@click.option('--all', is_flag=True, help='Update all devices found on the network (needs --first)')
+@click.option('--first', metavar='ROOM', help='The unit to update, and try in Apple Home, before the others')
 @click.option('--ip', help='Update a specific device by IP address')
 @click.option('--name', help='Override device name for this update (best used with --ip)')
 @click.option('--timeout', default=DISCOVERY_TIMEOUT, help='Discovery timeout in seconds')
-def update(all, ip, name, timeout):
+def update(all, first, ip, name, timeout):
     """Update firmware on selected or all devices (retains flash/pairings)"""
-    original_config = get_config_details()
-    target_version = original_config["version"]
-    original_device_name = original_config["device_name"]
+    if all and not first:
+        raise click.UsageError("--all needs --first ROOM, the unit you can try in Apple Home before the others follow.")
+    if not os.path.exists("src/config.h") or has_placeholder_wifi():
+        raise click.ClickException("src/config.h is missing or has no real Wi-Fi settings. "
+                                   "A unit with this firmware would never come back. Nothing was flashed.")
+    target_version = get_config_details()["version"]
+    commit = git_commit()
+    if not commit:
+        raise click.ClickException("git does not know the commit of this folder, so an update could not be checked. "
+                                   "Nothing was flashed.")
 
     selected_devices = []
 
@@ -230,20 +405,18 @@ def update(all, ip, name, timeout):
     else:
         # 2. Normal Path: Discovery
         click.echo(f"[*] Searching for {DISCOVERY_PROJECT_NAME} devices for {timeout}s...")
-        devices = discover_all_devices(timeout)
+        devices = [d for d in discover_all_devices(timeout) if d['type'] == "Network"]
 
         if not devices:
-            click.echo("[!] No network devices found.")
             if ip:
                 click.echo("[*] Tip: Provide --name with --ip to force an update without discovery.")
-            return
+            raise click.ClickException("No network devices found. Nothing was flashed.")
 
         if ip:
             selected_devices = [d for d in devices if d['address'] == ip]
             if not selected_devices:
-                click.echo(f"[!] Could not find device with IP {ip} in mDNS discovery.")
                 click.echo("[*] Tip: Provide --name with --ip to force an update without discovery.")
-                return
+                raise click.ClickException(f"Could not find device with IP {ip} in mDNS discovery. Nothing was flashed.")
             click.echo(f"[*] Targeting specific device: {selected_devices[0]['name']} ({ip})")
         else:
             # Show full table for interactive selection
@@ -273,34 +446,22 @@ def update(all, ip, name, timeout):
                         click.echo("[!] Invalid selection.")
                         return
 
+    if first:
+        selected_devices = sorted(selected_devices, key=lambda d: hostname_to_device_name(d['name']) != first)
+        if hostname_to_device_name(selected_devices[0]['name']) != first:
+            raise click.ClickException(f"No unit called {first} was found. Nothing was flashed.")
+
     for dev in selected_devices:
         # Derive DEVICE_NAME from mDNS hostname (e.g., "GootAC-Bedroom" -> "Bedroom")
-        target_device_name = name if (name and len(selected_devices) == 1) else hostname_to_device_name(dev['name'])
-        needs_swap = (target_device_name != original_device_name)
+        room = name if (name and len(selected_devices) == 1) else hostname_to_device_name(dev['name'])
+        click.echo(f"\n[>] Updating {room} @ {dev['address']}...")
+        before = update_unit(dev['address'], room, target_version, commit)
 
-        try:
-            if needs_swap:
-                click.echo(f"[*] Temporarily setting DEVICE_NAME to: {target_device_name}")
-                if not update_config_device_name(target_device_name):
-                    click.echo("[!] Failed to update config.h. Aborting.")
-                    return
-
-            click.echo(f"\n[>] Updating {dev['name']} @ {dev['address']}...")
-
-            # Clean build as requested
-            click.echo("[*] Performing clean build...")
-            run_pio_command(["clean"])
-
-            # Upload firmware
-            if run_pio_command(["upload"], port=dev['address']):
-                click.echo(f"[+] Successfully updated {dev['name']}")
-            else:
-                click.echo(f"[!] Failed to update {dev['name']}")
-
-        finally:
-            if needs_swap:
-                click.echo(f"[*] Restoring DEVICE_NAME to: {original_device_name}")
-                update_config_device_name(original_device_name)
+        if dev is selected_devices[0] and len(selected_devices) > 1:
+            click.echo(f"\n[?] {room} is the first unit. Operate this room in Apple Home now.")
+            others = ", ".join(hostname_to_device_name(d['name']) for d in selected_devices[1:])
+            if not click.confirm(f"[?] Did it work, and should the other units follow ({others})?", default=False):
+                stop_update(dev['address'], room, before, "you did not confirm the first unit")
 
 
 @cli.command()
@@ -314,13 +475,11 @@ def install(port, no_erase):
         click.echo("[!] Copy 'src/config.h.example' to 'src/config.h' and edit it first.")
         return
 
-    with open("src/config.h", "r") as f:
-        config_content = f.read()
-        if 'YOUR_SSID' in config_content or 'YOUR_PASSWORD' in config_content:
-            click.echo(click.style("\n[!] Warning: Defaults detected in src/config.h!", fg='yellow', bold=True))
-            if not click.confirm("[?] Are you sure you've entered your real WiFi credentials?", default=False):
-                click.echo("[!] Aborted. Update your config and try again.")
-                return
+    if has_placeholder_wifi():
+        click.echo(click.style("\n[!] Warning: Defaults detected in src/config.h!", fg='yellow', bold=True))
+        if not click.confirm("[?] Are you sure you've entered your real WiFi credentials?", default=False):
+            click.echo("[!] Aborted. Update your config and try again.")
+            return
 
     # 2. Selection
     target_port = port

@@ -29,6 +29,7 @@ extern "C" {
 #include <stdarg.h>
 
 #include "config.h"
+#include "version.h"
 
 #ifdef USE_FAKE_HEATPUMP
 #include "HeatPumpFake.h"

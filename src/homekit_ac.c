@@ -5,6 +5,7 @@
 #include "homekit_ac.h"
 #include "ac_controller.h"
 #include "config.h"
+#include "version.h"
 
 // Identify callback (required by HAP spec)
 void my_accessory_identify(homekit_value_t _value) {

@@ -83,10 +83,24 @@ pip install -r requirements.txt
 | Command | Description |
 | :--- | :--- |
 | `list` | Discover and display diagnostics for all GootAC units on the network and serial. |
-| `update` | Automatically update firmware on specific or all outdated devices (OTA). |
+| `update` | Update firmware over the air, and check every unit before and after. See below. |
 | `install` | Perform a factory reset and initial serial installation for new devices. |
 | `monitor` | Open the Serial Monitor for troubleshooting connected USB devices. |
 | `debug-usb` | Display detailed hardware and port information for connected controllers. |
+
+### Updating units
+
+```bash
+python3 manage.py update                          # choose from the units found
+python3 manage.py update --ip <IP> --name <ROOM>  # one unit, without discovery
+python3 manage.py update --all --first <ROOM>     # every unit, this room first
+```
+
+A unit is only flashed if it answers, has the expected room name, is connected to its AC and is paired with Apple Home. Afterwards it has 3 minutes to come back with the new version and commit, connected to the AC and paired. Then it must run for 5 minutes without another restart. With more than one unit, the tool stops after the first and asks you to try that room in Apple Home.
+
+If anything is wrong, the other units are left alone. The tool saves the unit's metrics and log in `update-logs/` (the log contains your Wi-Fi name, so do not share it) and prints the commands that flash the previous firmware. It never goes back by itself.
+
+The version is in `src/version.h`. If your `src/config.h` still has a `FW_VERSION` line, delete it.
 
 ---
 

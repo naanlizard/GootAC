@@ -28,6 +28,9 @@ pio run -t erase
 
 # Host-side tests for the pure decision core (no hardware needed)
 cd host_tests && make run
+
+# Tests of the update tool against fake units
+python3 -m unittest host_tests/test_manage.py
 ```
 
 The management utility `manage.py` wraps these commands with mDNS device discovery:
@@ -36,7 +39,7 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 python3 manage.py list          # discover devices on network + USB
-python3 manage.py update        # OTA update with interactive device selection
+python3 manage.py update        # OTA update with interactive device selection; checks each unit, stops at the first problem
 python3 manage.py install       # factory flash a new device via USB
 python3 manage.py monitor       # serial monitor
 ```
@@ -46,10 +49,11 @@ python3 manage.py monitor       # serial monitor
 `src/config.h` is gitignored and must be created from `src/config.h.example`. It defines:
 - `WIFI_SSID` / `WIFI_PASS` - network credentials
 - `DEVICE_NAME` - unit name; hostname and accessory name derive from it (`manage.py update` rewrites it per flash)
-- `FW_VERSION` - semver string used for OTA version comparison
 - `FORCE_HK_START` - if true, starts HomeKit server without waiting for AC handshake
 - `HUMIDITY_UNITS` - device names that publish the HomeKit target-humidity slider
 - `MIN/MAX_VALID_ROOM_TEMP_C` (optional) - sensor plausibility bounds
+
+`FW_VERSION` is in the tracked `src/version.h`: digits and dots only, raised with every release. The build adds the git commit (`git_commit.py`); `/metrics` reports both in `gootac_info`.
 
 ## Architecture
 
