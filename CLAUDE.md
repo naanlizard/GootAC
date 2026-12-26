@@ -83,13 +83,16 @@ Mitsubishi indoor unit
 - **The fan is a staircase: 100% until the room reaches the commanded target, then one rung down per 0.5 C of depth past it (75/50/25/QUIET).** Up-moves are immediate; down-moves wait out 60 s of sustained lower demand. A reading dithering across a boundary faster than the dwell pins at the higher level; slower dither is rate-bounded to one change per dwell, not pinned.
 - **A guard correction is re-notified from `ac_controller_loop()`, not the setter.** The server re-notifies the client's own value after the setter returns, and the per-client queue coalesces oldest-wins, so an inline correction loses.
 - **Target state persistence**: `/target_state.bin` on LittleFS with a checksum.
-- **External change detection**: the library flags `_externalUpdateOccurred` when a received settings packet differs from `wantedSettings`, and the controller syncs power always but mode only when the unit reports HEAT/COOL/AUTO in a fixed target mode: FAN and DRY are indistinguishable from the firmware's own idle band, and Smart Auto never syncs mode. Thresholds never sync. Fan is masked from that comparison, and so is temperature in FAN and DRY, since neither is commanded with a setpoint.
+- **A command counts only when the AC reports it.** Power, mode and setpoint of every SET are tracked (`CommandTrack`) until a settings packet shows them; the CN105 ACK only means "received". An unchanged report repeats the command after 15, 30 and 60 s, then every 10 minutes with `StatusFault` set. Fan and vane are never compared (some heads echo another fan token), nor is the setpoint in FAN and DRY, nor anything but power on an off unit. A head blocked by the shared outdoor unit still reports the commanded mode, so it counts as confirmed; never use `operating` for this.
+- **External change detection**: any other report is a remote press (`control_report()`), except a mix of the old and new power and mode within 15 s of a command, which is a head applying it in steps. Power always syncs; mode only when the unit is on and reports HEAT/COOL/AUTO in a fixed target mode: FAN and DRY are indistinguishable from the firmware's own idle band, and Smart Auto never syncs mode. Thresholds never sync. A press that is not adopted stands until the firmware's next own change.
+- **Boot compares the AC with an 8-byte record in RTC memory** (last reported and last sent power and mode; user blocks 32-33, the bootloader owns 0-31). After a reset, a match means the saved setting wins and anything else was a remote press. After a power cut (or without a valid record) the saved setting wins and nothing is adopted for the first `COLD_BOOT_MS`, because the head may be restarting itself. Only a real power-on skips the compressor dwell.
+- **An implausible room reading keeps the last good one for 10 minutes** (`hold_room()`); only then does the room count as unknown and native AUTO take over.
 
 ### Source Files
 
 - `main.cpp` — Boot sequence (WiFi, mDNS, OTA, web server), main loop and watchdogs
 - `ac_controller.cpp/.h` — HomeKit↔AC bridge: setters, persistence/migrations, external sync, `/metrics`, logging macros (`GLOG_*`, `HKLOG_*`)
-- `ac_decision.cpp/.h` — Pure decision core (call cycles, fan staircase, `normalize_thresholds()`, compressor gate); no Arduino/HomeKit deps, exercised by `host_tests/test_decide.cpp`
+- `ac_decision.cpp/.h` — Pure decision core (call cycles, fan staircase, `normalize_thresholds()`, compressor gate, command tracking); no Arduino/HomeKit deps, exercised by `host_tests/test_decide.cpp` and, together with the real `HeatPump.cpp` and a simulated AC, by `host_tests/control/`
 - `homekit_ac.c/.h` — HomeKit accessory definition (services, characteristics, pairing password)
 - `glog.h/.cpp` — Two-tier logger: `/log.0..15` generation files rotated by rename (32KB each, 512KB budget) for INFO+, plus a 4KB `.noinit` RAM ring for everything incl. TRACE; crash capture writes the ring to `/crash.log` on the first boot after an exception/wdt reset
 - `hk_log_bridge.cpp/.h` — RAM ring for the HomeKit library's own logs; only in the `d1_mini_hklog` env, served at `/hklog`
@@ -97,11 +100,12 @@ Mitsubishi indoor unit
 - `HeatPump.cpp/.h` — Vendored from [SwiCago/HeatPump](https://github.com/SwiCago/HeatPump) and modified locally. Key changes from upstream:
   - **Index-based setters** (`setModeIndex`, `setFanSpeedIndex`, `setVaneIndex`, `setWideVaneIndex`) added so `ac_controller.cpp` can set values by numeric index into the public `MODE_MAP`/`FAN_MAP`/`VANE_MAP` arrays, avoiding string comparisons and matching HomeKit's numeric characteristic model.
   - **`getWantedSettings()`** exposes the library's internal `wantedSettings` so the controller can compare desired vs actual state before sending redundant packets to the AC.
-  - **`sync(byte packetType)`** added for on-demand info requests (e.g., force a settings re-read after an update) rather than waiting for the next polling cycle.
-  - **`wasExternalUpdate()`** / `_externalUpdateOccurred` flag added to detect when a settings change came from the IR remote or unit itself rather than from our commands (see external change detection above).
+  - **`requestSettings()`** makes the next poll ask for the settings packet; every SET does this itself.
+  - **The settings callback runs for every settings packet**, changed or not: an unchanged one tells a lost command.
+  - **`unreadControl`** holds the control bits sent since the last settings packet, so `createPacket()` still sends a reversal that matches the old report.
   - **`GLOG_*` logging** integrated throughout — upstream uses `Serial.println` which conflicts with UART0 being reserved for the CN105 protocol. All debug output now routes through `glog`.
   - **Public constant maps** (`MODE_MAP`, `FAN_MAP`, `VANE_MAP`, etc.) moved from private to public so `ac_controller.cpp` can reference them for command logging and comparisons.
-  - **Non-blocking `connect()`/`update()`**: upstream busy-waits (2s settle + handshake, 1-3s per SET) replaced with state machines driven from `loop()`; `update()` queues, the ACK is consumed asynchronously with one resend, and reconnect backs off 10s between rounds. `updateInFlight()` lets the controller hold its post-update settings re-read until the SET lands.
+  - **Non-blocking `connect()`/`update()`**: upstream busy-waits (2s settle + handshake, 1-3s per SET) replaced with state machines driven from `loop()`; `update()` queues, the ACK is consumed asynchronously with one resend, and reconnect backs off 10s between rounds.
   - **Protocol byte tables in PROGMEM** (file-scope in HeatPump.cpp) instead of per-instance RAM members; the free operators for the value structs live in `HeatPumpCommon.cpp`, shared with the fake driver.
 
 ### Build Flags (platformio.ini)

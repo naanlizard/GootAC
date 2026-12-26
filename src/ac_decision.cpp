@@ -187,3 +187,163 @@ bool comp_gate_admit(CompGateState& st, uint8_t sig, bool user_write, uint32_t n
 void comp_gate_observe_external(CompGateState& st, uint8_t sig, uint32_t now_ms) {
   if (sig != st.sig) { st.sig = sig; st.since = now_ms; }
 }
+
+bool same_setting(const AcSetting& cmd, const AcSetting& report) {
+  if (cmd.power != report.power) return false;
+  if (!cmd.power) return true;
+  if (cmd.mode != report.mode) return false;
+  if (cmd.mode == MODE_IDX_FAN || cmd.mode == MODE_IDX_DRY || isnan(cmd.temp)) return true;
+  return fabsf(cmd.temp - report.temp) < SENSOR_STEP_C * 0.5f;
+}
+
+static constexpr uint32_t QUICK_REPEAT_MS = 15000;
+static constexpr uint32_t SLOW_REPEAT_MS  = 600000;
+static constexpr uint8_t  QUICK_REPEATS   = 3;
+
+// Repeats 15, 30 and 60 s after the command, then every 10 minutes.
+static bool repeat_time(const CommandTrack& t, uint32_t now_ms) {
+  const uint32_t wait = t.repeats >= QUICK_REPEATS ? SLOW_REPEAT_MS
+                      : t.repeats == 2             ? 2 * QUICK_REPEAT_MS
+                                                   : QUICK_REPEAT_MS;
+  return now_ms - t.since >= wait;
+}
+
+void track_command(CommandTrack& t, const AcSetting& cmd, uint32_t now_ms) {
+  if (t.pending() && same_setting(t.sent, cmd)) {
+    if (t.state != CMD_DUE) return;  // a fan-only packet in between is not a repeat
+    if (t.repeats <= QUICK_REPEATS) t.repeats++;
+    t.state = CMD_PENDING;
+  } else {
+    // An unconfirmed `sent` may still land, so even a return to `last` needs a report.
+    const bool unread = t.pending();
+    t.prev = unread ? t.sent : t.last;
+    t.state = unread || !same_setting(cmd, t.last) ? CMD_PENDING : CMD_SETTLED;
+    t.repeats = 0;
+  }
+  t.sent = cmd;
+  t.since = now_ms;
+}
+
+// A head may show the new power before the new mode. Such a mix of old and new,
+// soon after a command, is not a press on the remote.
+static bool half_landed(const CommandTrack& t, const AcSetting& report, uint32_t now_ms) {
+  const bool setpoint_only = t.sent.power && report.mode == t.sent.mode;
+  return report.power && !setpoint_only && now_ms - t.since < QUICK_REPEAT_MS &&
+         (report.mode == t.last.mode || report.mode == t.prev.mode ||
+          report.mode == t.sent.mode);
+}
+
+AcReport track_report(CommandTrack& t, const AcSetting& report, uint32_t now_ms) {
+  const bool moved = !same_setting(t.last, report);
+  const bool not_landed = t.pending() && (!moved || same_setting(t.prev, report) ||
+                                          half_landed(t, report, now_ms));
+  t.last = report;
+  t.seen = true;
+  if (t.state == CMD_NONE) return REPORT_STEADY;
+  if (same_setting(t.sent, report)) {
+    const bool landed = t.pending();
+    t.state = CMD_SETTLED;
+    if (now_ms >= COLD_BOOT_MS) t.cold = false;
+    return landed ? REPORT_CONFIRMED : REPORT_STEADY;
+  }
+  if (t.cold || not_landed) {
+    t.state = repeat_time(t, now_ms) ? CMD_DUE : CMD_PENDING;
+    if (track_fault(t, now_ms)) t.cold = false;
+    return REPORT_STEADY;
+  }
+  if (!moved) return REPORT_STEADY;
+  t.state = CMD_SETTLED;
+  return REPORT_EXTERNAL;
+}
+
+bool track_wants_send(const CommandTrack& t) {
+  return t.state == CMD_DUE || t.state == CMD_NONE;
+}
+
+bool track_wants_report(const CommandTrack& t, uint32_t now_ms) {
+  return t.state == CMD_PENDING && repeat_time(t, now_ms);
+}
+
+bool track_fault(const CommandTrack& t, uint32_t now_ms) {
+  return t.pending() && (t.repeats > QUICK_REPEATS ||
+                         (t.repeats == QUICK_REPEATS && now_ms - t.since >= QUICK_REPEAT_MS));
+}
+
+float hold_room(RoomHold& h, float raw, float lo, float hi, uint32_t now_ms) {
+  if (raw >= lo && raw <= hi) {
+    h.good = raw;
+    h.at = now_ms;
+  } else if (now_ms - h.at >= ROOM_HOLD_MS) {
+    h.good = 0.0f;
+  }
+  return h.good;
+}
+
+static constexpr uint32_t BOOT_RECORD_MAGIC = 0x474F4F54;
+
+static uint32_t pack_setting(const AcSetting& s) { return (s.power ? 0x80u : 0u) | s.mode; }
+
+static AcSetting unpack_setting(uint32_t bits) {
+  AcSetting s;
+  s.power = (bits & 0x80u) != 0;
+  s.mode = bits & 0x7Fu;
+  s.temp = NAN;
+  return s;
+}
+
+BootRecord boot_record(const CommandTrack& t) {
+  if (t.state == CMD_NONE) return {0, 0};  // invalid on purpose: nothing to compare with yet
+  const uint32_t data = pack_setting(t.last) << 8 | pack_setting(t.sent);
+  return {data, data ^ BOOT_RECORD_MAGIC};
+}
+
+void control_boot(ControlState& s, bool power_on, const BootRecord& rec) {
+  s = ControlState();
+  if (!power_on && rec.check == (rec.data ^ BOOT_RECORD_MAGIC)) {
+    s.track.last = unpack_setting(rec.data >> 8);
+    s.track.sent = unpack_setting(rec.data);
+    s.track.state = CMD_SETTLED;
+    return;
+  }
+  s.track.cold = true;
+  if (power_on) {
+    // The compressor stood still during the cut: no dwell to wait out.
+    s.gate.sig = COMP_SIG_IDLE;
+    s.gate.since = 0u - COMP_MIN_DWELL_MS;
+  }
+}
+
+StepResult control_step(ControlState& s, const DecisionInput& in, bool user_write,
+                        DecisionOutput& out) {
+  if (!s.track.seen) return STEP_WAIT;
+  if (isnan(in.room_temp) && in.active && !user_write) return STEP_WAIT;
+  out = ac_decide(in, s.decision);
+
+  const uint8_t reported = comp_sig(s.track.last.power, s.track.last.mode);
+  // A reset counts as a transition, so a crash loop cannot bypass the dwell.
+  if (s.gate.sig == COMP_SIG_NONE) {
+    s.gate.sig = reported;
+    s.gate.since = in.now_ms;
+  }
+  const uint8_t sig = comp_sig(out.power, out.mode);
+  // The last command never landed and the AC is already where we want it.
+  const bool no_transition = s.track.state == CMD_DUE && sig == reported;
+  return comp_gate_admit(s.gate, sig, user_write || no_transition, in.now_ms)
+             ? STEP_APPLY : STEP_DEFERRED;
+}
+
+AcReport control_report(ControlState& s, const AcSetting& report, uint32_t now_ms,
+                        uint8_t& active, uint8_t& target_mode) {
+  const AcReport kind = track_report(s.track, report, now_ms);
+  if (kind != REPORT_EXTERNAL) return kind;
+  comp_gate_observe_external(s.gate, comp_sig(report.power, report.mode), now_ms);
+  active = report.power ? 1 : 0;
+  // An off unit still reports its old mode, Smart Auto keeps its own, and FAN
+  // and DRY look like the firmware's own idle band: none of these is intent.
+  if (report.power && target_mode != HK_TARGET_AUTO) {
+    if (report.mode == MODE_IDX_HEAT) target_mode = HK_TARGET_HEAT;
+    else if (report.mode == MODE_IDX_COOL) target_mode = HK_TARGET_COOL;
+    else if (report.mode == MODE_IDX_AUTO) target_mode = HK_TARGET_AUTO;
+  }
+  return kind;
+}

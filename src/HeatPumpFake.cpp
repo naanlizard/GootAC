@@ -2,12 +2,8 @@
 // Class declaration in HeatPump.h is unchanged; only this .cpp replaces
 // HeatPump.cpp via the d1_mini_fake PlatformIO env's src_filter.
 //
-// Private-member access trick: ac_controller.cpp calls hp->wasExternalUpdate()
-// which is inline in HeatPump.h and reads the private bool. To make the fake
-// drive that flag without touching the header, the inject free functions set
-// file-static "pending" flags that the class method bodies (which CAN read
-// private members because they are member functions) act on the next loop()
-// or update().
+// The inject free functions cannot reach the private members, so they set
+// file-static "pending" values that loop() applies.
 
 #include "HeatPump.h"
 #include "HeatPumpFake.h"
@@ -28,7 +24,8 @@ static bool s_updatePending = false;
 static unsigned long s_updateAckDeadlineMs = 0;
 
 // Injection seams (set by gootac_fake_*; consumed by HeatPump method bodies)
-static bool s_pendingExternalFlag = false;
+static bool s_pendingExternal = false;
+static heatpumpSettings s_pendingExternalValue;
 static bool s_pendingRoomTemp = false;
 static float s_pendingRoomTempValue = 0.0f;
 
@@ -68,7 +65,6 @@ HeatPump::HeatPump() {
   firstRun = true;
   tempMode = false;
   externalUpdate = false;
-  _externalUpdateOccurred = false;
   wideVaneAdj = false;
 
   onConnectCallback = nullptr;
@@ -95,18 +91,12 @@ bool HeatPump::connect(HardwareSerial *serial, bool /*retry*/) {
 }
 
 bool HeatPump::update() {
-  // If an inject helper queued an external-flag, set it now (we are inside a
-  // member function, so private members are accessible).
-  if (s_pendingExternalFlag) {
-    _externalUpdateOccurred = true;
-    s_pendingExternalFlag = false;
-  }
   s_updatePending = true;
   s_updateAckDeadlineMs = millis() + ACK_LATENCY_MS;
   return true;
 }
 
-bool HeatPump::updateInFlight() { return s_updatePending; }
+void HeatPump::requestSettings() {}
 
 void HeatPump::sync(byte /*packetType*/) {
   if (settingsChangedCallback) settingsChangedCallback();
@@ -234,20 +224,21 @@ void HeatPump::loop() {
       roomTempChangedCallback(currentStatus.roomTemperature);
   }
 
+  // Apply a pending remote press (from /fake/external).
+  if (s_pendingExternal) {
+    currentSettings = s_pendingExternalValue;
+    s_pendingExternal = false;
+    if (settingsChangedCallback) settingsChangedCallback();
+  }
+
   // Ack pending update after ACK_LATENCY_MS.
   if (s_updatePending && (long)(now - s_updateAckDeadlineMs) >= 0) {
     s_updatePending = false;
-    bool changed = (currentSettings.power != wantedSettings.power) ||
-                   (currentSettings.mode != wantedSettings.mode) ||
-                   (currentSettings.temperature != wantedSettings.temperature) ||
-                   (currentSettings.fan != wantedSettings.fan) ||
-                   (currentSettings.vane != wantedSettings.vane) ||
-                   (currentSettings.wideVane != wantedSettings.wideVane);
     currentSettings = wantedSettings;
     currentStatus.operating =
         currentSettings.power && strcmp(currentSettings.power, "ON") == 0 &&
         currentSettings.mode && strcmp(currentSettings.mode, "FAN") != 0;
-    if (changed && settingsChangedCallback) settingsChangedCallback();
+    if (settingsChangedCallback) settingsChangedCallback();
     if (statusChangedCallback) statusChangedCallback(currentStatus);
   }
 
@@ -256,6 +247,8 @@ void HeatPump::loop() {
   if (elapsedMs >= 1000) {
     float seconds = elapsedMs / 1000.0f;
     s_lastRoomTempDriftMs = now;
+    // The real driver reports every settings poll, changed or not.
+    if (settingsChangedCallback) settingsChangedCallback();
     float rate = 0.0f;
     float target = currentStatus.roomTemperature;
     bool poweredOn = currentSettings.power &&
@@ -308,10 +301,8 @@ void gootac_fake_inject_external(const char *power, const char *mode,
       }
   }
   if (temperature > 0) s.temperature = temperature;
-  g_instance->setSettings(s);
-  // Mark the next update() as external-origin so wasExternalUpdate() trips.
-  s_pendingExternalFlag = true;
-  g_instance->update();
+  s_pendingExternalValue = s;
+  s_pendingExternal = true;
 }
 
 void gootac_fake_force_room_temperature(float t) {

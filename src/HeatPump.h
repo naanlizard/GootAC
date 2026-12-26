@@ -158,6 +158,9 @@ private:
   bool updatePending = false;
   bool awaitingAck = false;
   uint8_t updateRetries = 0;
+  // Control bits sent since the last settings packet: until then currentSettings
+  // is old, and a reversal that matches it must still go out.
+  byte unreadControl = 0;
   unsigned long ackDeadline = 0;
   ConnState connState = CONN_IDLE;
   unsigned long connSince = 0;
@@ -166,7 +169,6 @@ private:
   bool firstRun;
   bool tempMode;
   bool externalUpdate;
-  bool _externalUpdateOccurred;
   bool wideVaneAdj;
   int bitrate = 2400;
 
@@ -250,10 +252,8 @@ public:
   float getRoomTemperature();
   bool getOperating();
   bool isConnected();
-  bool wasExternalUpdate() { return _externalUpdateOccurred; }
-  // True while a queued SET has not yet been written and acknowledged; an
-  // info request sent in that window would read back pre-SET state.
-  bool updateInFlight();
+  // Makes the next poll ask for the settings packet.
+  void requestSettings();
 
   float FahrenheitToCelsius(int tempF);
   int CelsiusToFahrenheit(float tempC);
