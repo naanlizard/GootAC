@@ -478,7 +478,10 @@ void ac_controller_init(HeatPump *heatPumpInstance) {
   hp->setStatusChangedCallback([](heatpumpStatus status) {
     ac_controller_sync_from_ac();
   });
+}
 
+// Needs a Wi-Fi connection: the HomeKit server announces itself over mDNS.
+void ac_controller_start_homekit() {
   homekit_ac_apply_humidity_gate();
   GLOG_INFO("SYS", "Target-humidity slider: %s",
             device_has_humidity_feed() ? "published" : "gated off (no HUMIDITY_UNITS match)");
@@ -729,6 +732,13 @@ void ac_controller_sync_from_ac() {
       GLOG_INFO("MITSUBISHI", "StatusFault: cleared");
     }
   }
+}
+
+bool ac_controller_idle() {
+  const AcSetting &ac = g_ctl.track.last;
+  return !pending_update && !g_ctl.track.pending() &&
+         comp_sig(g_last_decision.power, g_last_decision.mode) == COMP_SIG_IDLE &&
+         comp_sig(ac.power, ac.mode) == COMP_SIG_IDLE;
 }
 
 void ac_controller_identify() {

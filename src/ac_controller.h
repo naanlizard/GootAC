@@ -41,10 +41,14 @@ extern "C" {
 typedef struct HeatPump HeatPump;
 #endif
 
+// Before HeatPump::connect(): it registers the callbacks.
 void ac_controller_init(HeatPump* heatPumpInstance);
+void ac_controller_start_homekit();
 void ac_controller_loop();
 void ac_controller_sync_from_ac();
 void ac_controller_identify();
+// Nothing runs on the compressor and the AC confirmed the last command.
+bool ac_controller_idle();
 
 #ifdef __cplusplus
 // Streams Prometheus text-exposition metrics to a Print sink (the web server's

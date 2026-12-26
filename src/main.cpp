@@ -77,6 +77,7 @@ const char *password = WIFI_PASS;
 unsigned long lastUptimeUpdate = 0;
 
 HeatPump hp;
+static bool networkStarted = false;
 bool homekitStarted = false;
 
 // Helper to get formatted uptime string
@@ -354,25 +355,21 @@ void setup_webserver() {
   GLOG_INFO("SYS", "Web server started on port 80");
 }
 
-void setup_wifi() {
-  WiFi.mode(WIFI_STA);
-  // Capture reset info before WiFi clears anything
+static void log_reset_reason() {
   String reason = ESP.getResetReason();
   if (reason.indexOf("Exception") != -1 || reason.indexOf("Watchdog") != -1) {
     GLOG_ERROR("SYS", "PREVIOUS CRASH: %s | %s%s", reason.c_str(),
                ESP.getResetInfo().c_str(),
                glog_crash_captured() ? " (pre-crash trace at /crash)" : "");
   }
+}
 
+// Returns at once: wifi_loop() picks up the connection.
+void setup_wifi() {
+  WiFi.mode(WIFI_STA);
   WiFi.hostname(hostName);
   WiFi.begin(ssid, password);
   GLOG_INFO("WIFI", "Connecting to %s...", ssid);
-  while (WiFi.status() != WL_CONNECTED) {
-    delay(500);
-    GLOG_TRACE("WIFI", "Still waiting for connection...");
-    ESP.wdtFeed();
-  }
-  GLOG_INFO("WIFI", "Connected! IP: %s", WiFi.localIP().toString().c_str());
 }
 
 void setup_ota() {
@@ -392,6 +389,45 @@ void setup_ota() {
   // NOTE: mDNS TXT values MUST stay in scope or be copied by the library.
   // We use the 60s loop to update dynamic values safely.
   MDNS.addServiceTxt("arduino", "tcp", "rssi", "0");
+}
+
+static void start_network() {
+  GLOG_INFO("WIFI", "Connected! IP: %s", WiFi.localIP().toString().c_str());
+  MDNS.begin(hostName);
+  setup_ota();
+  setup_webserver();
+  networkStarted = true;
+}
+
+static constexpr unsigned long WIFI_RETRY_MS = 60000;
+static constexpr unsigned long OFFLINE_REBOOT_MS = 60UL * 60000UL;
+
+static void wifi_loop() {
+  static unsigned long lastOnline = 0, lastAttempt = 0;
+  static bool online = false;
+  const unsigned long now = millis();
+
+  if (WiFi.status() == WL_CONNECTED) {
+    if (!networkStarted) start_network();
+    else if (!online) GLOG_INFO("WIFI", "Connection is back");
+    online = true;
+    lastOnline = lastAttempt = now;
+    return;
+  }
+  if (online) GLOG_WARN("WIFI", "Connection lost");
+  online = false;
+  if (now - lastAttempt >= WIFI_RETRY_MS) {
+    lastAttempt = now;
+    GLOG_TRACE("WIFI", "Retrying...");
+    WiFi.begin(ssid, password);
+  }
+  // Last resort for a stuck network stack. The AC comes first: never while it
+  // heats, cools or dries, or has not confirmed a command.
+  if (now - lastOnline >= OFFLINE_REBOOT_MS && ac_controller_idle()) {
+    GLOG_ERROR("SYS", "No Wi-Fi for 60 minutes; rebooting");
+    delay(100);
+    ESP.restart();
+  }
 }
 
 void setup() {
@@ -419,13 +455,8 @@ void setup() {
   // protocol! No serial logging allowed to preserve AC communication
   // integerity.
 
-  setup_wifi();
-  MDNS.begin(hostName);
-  setup_ota();
-  setup_webserver();
-
+  log_reset_reason();
   GLOG_BOOT("Reset reason: %s", ESP.getResetReason().c_str());
-  GLOG_BOOT("IP: %s", WiFi.localIP().toString().c_str());
 
   // Configuration Audit
   GLOG_BOOT("--- CONFIG ---");
@@ -438,23 +469,29 @@ void setup() {
 
   GLOG_BOOT("Initial Heap: %d bytes", ESP.getFreeHeap());
 
+  // The AC comes before the network. The controller must be ready first, or it
+  // misses the first settings packet.
   GLOG_INFO("BOOT", "Connecting to AC physical unit (CN105)...");
+  ac_controller_init(&hp);
   hp.connect(&Serial);
 
-  // status-change callback is registered later in ac_controller_init();
-  // HeatPump uses a single-slot std::function, so the one set there wins.
+  setup_wifi();
 
   GLOG_BOOT("Setup complete! Entering loop...");
 }
 
 void loop() {
+  // Heartbeat & UART Processing (internal 500ms protocol sync)
+  hp.loop();
+  ac_controller_loop();
+
+  wifi_loop();
+  if (!networkStarted) return;
+
   ArduinoOTA.handle();
   MDNS.update();
   server.handleClient();
   yield();
-
-  // Heartbeat & UART Processing (internal 500ms protocol sync)
-  hp.loop();
 
   // Update mDNS diagnostic data every 60s
   if (millis() - lastUptimeUpdate > 60000) {
@@ -463,32 +500,16 @@ void loop() {
     MDNS.addServiceTxt("arduino", "tcp", "rssi", String(WiFi.RSSI()));
   }
 
-  // --- Network Stability Watchdogs ---
-  static unsigned long lastWiFiConnected = 0;
-  if (WiFi.status() == WL_CONNECTED) {
-    lastWiFiConnected = millis();
-  } else if (millis() - lastWiFiConnected > 120000) {
-    // Wi-Fi lost for > 2 minutes. Reboot to ensure clean state and prevent TCP
-    // socket exhaustion.
-    GLOG_ERROR("SYS", "CRITICAL: Wi-Fi connection lost for > 120s! Watchdog rebooting...");
-    delay(100);
-    ESP.restart();
-  }
-
-
   if (!homekitStarted) {
-    bool hasAcData =
-        (hp.getRoomTemperature() > 0 && hp.getPowerSetting() != nullptr);
-    if (FORCE_HK_START || hasAcData) {
-      if (hasAcData) {
-        GLOG_INFO("BOOT", "AC Handshake OK! Room=%sC Power=%s", String(hp.getRoomTemperature(), 1).c_str(),
-                   hp.getPowerSetting() ? hp.getPowerSetting() : "N/A");
+    if (FORCE_HK_START || hp.isConnected()) {
+      if (hp.isConnected()) {
+        GLOG_INFO("BOOT", "AC Handshake OK!");
       } else {
         GLOG_WARN("BOOT", "AC DATA MISSING! Starting HomeKit anyway (FORCE_HK_START=YES)");
       }
       GLOG_TRACE("BOOT", "Entering HomeKit initialization...");
 
-      ac_controller_init(&hp);
+      ac_controller_start_homekit();
 
       GLOG_INFO("BOOT", "HomeKit Server Started!");
       homekitStarted = true;
@@ -500,7 +521,5 @@ void loop() {
         GLOG_TRACE("BOOT", "Waiting for physical AC responses on UART...");
       }
     }
-  } else {
-    ac_controller_loop();
   }
 }

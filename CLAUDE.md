@@ -90,7 +90,7 @@ Mitsubishi indoor unit
 
 ### Source Files
 
-- `main.cpp` — Boot sequence (WiFi, mDNS, OTA, web server), main loop and watchdogs
+- `main.cpp` — Boot sequence (AC first; mDNS, OTA, web server and HomeKit when WiFi connects), main loop and watchdogs
 - `ac_controller.cpp/.h` — HomeKit↔AC bridge: setters, persistence/migrations, external sync, `/metrics`, logging macros (`GLOG_*`, `HKLOG_*`)
 - `ac_decision.cpp/.h` — Pure decision core (call cycles, fan staircase, `normalize_thresholds()`, compressor gate, command tracking); no Arduino/HomeKit deps, exercised by `host_tests/test_decide.cpp` and, together with the real `HeatPump.cpp` and a simulated AC, by `host_tests/control/`
 - `homekit_ac.c/.h` — HomeKit accessory definition (services, characteristics, pairing password)
@@ -121,4 +121,4 @@ Mitsubishi indoor unit
 
 ### Maintenance Behavior
 
-WiFi loss beyond 2 minutes triggers a reboot. There is no periodic maintenance reboot; units run for weeks. After an exception/wdt reset the pre-crash verbose ring is served at `/crash` and one ERROR line at boot points there.
+The AC is controlled from boot on, with or without WiFi. WiFi is retried every 60 s; after 60 minutes offline the unit reboots, but only while nothing runs on the compressor and the last command is confirmed. There is no periodic maintenance reboot; units run for weeks. After an exception/wdt reset the pre-crash verbose ring is served at `/crash` and one ERROR line at boot points there.
