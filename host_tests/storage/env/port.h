@@ -25,6 +25,11 @@ uint32_t fake_flash_base(void);
 void     fake_flash_erase_all(void);
 byte    *fake_flash_bytes(void);
 
+// Power loss: after this many more written bytes (an erase counts as one) nothing
+// reaches the flash any more. -1 = no limit.
+extern long fake_flash_budget;
+extern int  fake_flash_writes, fake_flash_erases;
+
 int fake_spi_flash_read(uint32_t addr, void *buf, size_t size);
 int fake_spi_flash_write(uint32_t addr, const void *buf, size_t size);
 int fake_spi_flash_erase_sector(uint32_t sector);

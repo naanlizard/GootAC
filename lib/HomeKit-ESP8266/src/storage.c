@@ -74,13 +74,14 @@ typedef struct {
 
     byte _reserved[6]; // align record to be 80 bytes
     byte active;
-} pairing_data_t;
+} __attribute__((aligned(4))) pairing_data_t; // flash writes need an aligned source
+_Static_assert(sizeof(pairing_data_t) == 80, "record size is fixed by units in the field");
 
 // A record is occupied if its magic matches, and deletion below clears the whole
 // record including the magic. `active` is deliberately not consulted: the older
 // Mixiaoxiao layout wrote that byte as 0, so gating reads on it makes every
-// pairing created before this library was installed disappear. Keep this test
-// identical to _find_empty_block's, or occupancy and reuse will disagree.
+// pairing created before this library was installed disappear. A cleared record is
+// not free either: flash cannot raise bits, so only compact_data() makes it usable.
 static inline bool pairing_present(const pairing_data_t *d) {
     return memcmp(d->magic, hap_magic, sizeof(d->magic)) == 0;
 }
@@ -190,27 +191,6 @@ int homekit_storage_reset() {
     return homekit_storage_init(true);
 }
 
-int homekit_storage_reset_pairing_data() {
-    INFO("Removing all pairings");
-
-    pairing_data_t data;
-    for (int i = 0; i < MAX_PAIRINGS; i++) {
-        spiflash_read(PAIRINGS_ADDR + (sizeof(data) * i), (uint32_t *) &data, sizeof(data));
-        if (!memcmp(data.magic, hap_magic, sizeof(data.magic))) {
-            memset(&data, 0, sizeof(data));
-            // Clear every record, not just the first. The caller reaches this
-            // after the last admin pairing goes away and expects the table
-            // emptied so pair setup can be offered again.
-            if (!spiflash_write(PAIRINGS_ADDR + (sizeof(data) * i), (uint32_t *) &data, sizeof(data))) {
-                ERROR("Failed to remove pairing from HomeKit storage");
-                return -2;
-            }
-        }
-    }
-
-    return 0;
-}
-
 void homekit_storage_save_accessory_id(const char *accessory_id) {
     int size = ACCESSORY_ID_SIZE;
     if (size & 3)
@@ -283,13 +263,56 @@ int homekit_storage_load_accessory_key(ed25519_key *key) {
 }
 
 static int _find_empty_block() {
-    pairing_data_t data;
+    pairing_data_t data, empty;
+    memset(&empty, 0xff, sizeof(empty));
     for (int i = 0; i < MAX_PAIRINGS; i++) {
-        spiflash_read(PAIRINGS_ADDR + (sizeof(data) * i), (uint32_t *) &data, sizeof(data));
-        if (memcmp(data.magic, hap_magic, sizeof(hap_magic)))
+        if (spiflash_read(PAIRINGS_ADDR + (sizeof(data) * i), (uint32_t *) &data, sizeof(data))
+                && !memcmp(&data, &empty, sizeof(data)))
             return i;
     }
     return -1;
+}
+
+// The magic goes last, so a record cut off by a power loss does not count.
+static bool write_pairing(int idx, const pairing_data_t *data) {
+    const uint32_t addr = PAIRINGS_ADDR + sizeof(*data) * idx;
+    const size_t head = sizeof(data->magic), body = sizeof(*data) - head;
+    const byte *src = (const byte *) data;
+    pairing_data_t check;
+    return spiflash_write(addr + head, (uint32_t *) (src + head), body)
+        && spiflash_read(addr, (uint32_t *) &check, sizeof(check))
+        && !memcmp((byte *) &check + head, src + head, body)
+        && spiflash_write(addr, (uint32_t *) src, head)
+        && spiflash_read(addr, (uint32_t *) &check, sizeof(check))
+        && pairing_present(&check);
+}
+
+static int find_record(const char *device_id, pairing_data_t *data) {
+    for (int i = 0; i < MAX_PAIRINGS; i++) {
+        spiflash_read(PAIRINGS_ADDR + (sizeof(*data) * i), (uint32_t *) data, sizeof(*data));
+        if (pairing_present(data) && !memcmp(data->device_id, device_id, sizeof(data->device_id)))
+            return i;
+    }
+    return -1;
+}
+
+// Clears every record of device_id (NULL: of everybody) except the one at `keep`.
+// A power loss during an update can leave two records of one controller.
+static int clear_records(const char *device_id, int keep) {
+    pairing_data_t data;
+    for (int i = 0; i < MAX_PAIRINGS; i++) {
+        spiflash_read(PAIRINGS_ADDR + (sizeof(data) * i), (uint32_t *) &data, sizeof(data));
+        if (i == keep || !pairing_present(&data)
+                || (device_id && memcmp(data.device_id, device_id, sizeof(data.device_id))))
+            continue;
+
+        memset(&data, 0, sizeof(data));
+        if (!spiflash_write(PAIRINGS_ADDR + (sizeof(data) * i), (uint32_t *) &data, sizeof(data))) {
+            ERROR("Failed to remove pairing from HomeKit storage");
+            return -2;
+        }
+    }
+    return 0;
 }
 
 bool homekit_storage_can_add_pairing() {
@@ -304,6 +327,10 @@ bool homekit_storage_can_add_pairing() {
 
 static int compact_data() {
     byte *storage = malloc(PAIRINGS_OFFSET + (MAX_PAIRINGS * sizeof(pairing_data_t)));
+    if (!storage) {
+        ERROR("Failed to compact HomeKit storage: out of memory");
+        return -4;
+    }
     if (!spiflash_read(STORAGE_BASE_ADDR, (uint32_t *) storage, PAIRINGS_OFFSET + (MAX_PAIRINGS * sizeof(pairing_data_t)))) {
         ERROR("Failed to read storage sector");
         free(storage);
@@ -333,45 +360,49 @@ static int compact_data() {
         free(storage);
         return -2;
     }
-    if (!spiflash_write(STORAGE_BASE_ADDR, (uint32_t *) storage, PAIRINGS_OFFSET)) {
-        ERROR("Failed to compact HomeKit storage: error writing compacted storage header");
-        free(storage);
-        return -1;
-    }
-    for (int i = 0; i < next_pairing_idx; i++) {
-        int offset = PAIRINGS_OFFSET + (i * sizeof(pairing_data_t));
-        pairing_data_t *data = (pairing_data_t *) &storage[offset];
-        if (!memcmp(data->magic, hap_magic, sizeof(hap_magic))) {
-            if (!spiflash_write(STORAGE_BASE_ADDR + offset, (uint32_t *) &storage[offset], sizeof(pairing_data_t) - 4)) {
-                ERROR("Failed to compact HomeKit storage: error writing compacted storage");
-                free(storage);
-                return -1;
-            }
-        } else break;
-    }
-
+    // The sector's own magic goes last: after a power loss the next boot formats a
+    // clean sector instead of running with a broken key.
+    bool ok = spiflash_write(ACCESSORY_ID_ADDR, (uint32_t *) &storage[ACCESSORY_ID_OFFSET],
+                             PAIRINGS_OFFSET - ACCESSORY_ID_OFFSET);
+    for (int i = 0; ok && i < next_pairing_idx; i++)
+        ok = write_pairing(i, (pairing_data_t *) &storage[PAIRINGS_OFFSET + (i * sizeof(pairing_data_t))]);
     free(storage);
 
+    if (!ok || !homekit_storage_set_magic()) {
+        ERROR("Failed to compact HomeKit storage");
+        return -1;
+    }
     return 0;
 }
 
 static int find_empty_block() {
+    // Without its magic (a failed compaction) the next boot formats the sector: a
+    // pairing saved now would be lost.
+    if (!homekit_storage_magic_valid())
+        return -1;
+
     int index = _find_empty_block();
-    if (index == -1) {
-        compact_data();
+    if (index == -1 && compact_data() == 0)
         index = _find_empty_block();
-    }
     INFO("empty block %d", index);
     return index;
 }
 
-int homekit_storage_add_pairing(const char *device_id, const ed25519_key *device_key, byte permissions) {
-    int next_block_idx = find_empty_block();
-    if (next_block_idx == -1) {
-        ERROR("Failed to write pairing info to HomeKit storage: max number of pairings");
+// Saves the record and clears any older one of the same controller.
+static int save_pairing(const pairing_data_t *data) {
+    int idx = find_empty_block();
+    if (idx == -1) {
+        ERROR("Failed to write pairing info to HomeKit storage: no free slot");
         return -2;
     }
+    if (!write_pairing(idx, data)) {
+        ERROR("Failed to write pairing info to HomeKit storage");
+        return -1;
+    }
+    return clear_records(data->device_id, idx);
+}
 
+int homekit_storage_add_pairing(const char *device_id, const ed25519_key *device_key, byte permissions) {
     pairing_data_t data;
     memset(&data, 0xff, sizeof(data));
     memcpy(data.magic, hap_magic, sizeof(data.magic));
@@ -386,98 +417,56 @@ int homekit_storage_add_pairing(const char *device_id, const ed25519_key *device
     }
     data.permissions = permissions;
 
-    if (!spiflash_write(PAIRINGS_ADDR + (sizeof(data) * next_block_idx), (uint32_t *) &data, sizeof(data) - 4)) { // last 4 bytes is the status, ff = active, 00 = deleted
-        ERROR("Failed to write pairing info to HomeKit storage");
-        return -1;
-    }
-
-    return 0;
+    return save_pairing(&data);
 }
 
 int homekit_storage_update_pairing(const char *device_id, byte permissions) {
     pairing_data_t data;
-    for (int i = 0; i < MAX_PAIRINGS; i++) {
-        spiflash_read(PAIRINGS_ADDR + (sizeof(data) * i), (uint32_t *) &data, sizeof(data));
-        if (memcmp(data.magic, hap_magic, sizeof(data.magic)))
-            continue;
-
-        if (!memcmp(data.device_id, device_id, sizeof(data.device_id))) {
-            if (data.permissions == permissions) {
-                INFO("permissions have not changed?");
-                return 0;
-            }
-
-            int next_block_idx = find_empty_block();
-            if (next_block_idx == -1) {
-                ERROR("Failed to write pairing info to HomeKit storage: max number of pairings");
-                return -2;
-            }
-
-            data.permissions = permissions;
-
-            if (!spiflash_write(PAIRINGS_ADDR + (sizeof(data) * next_block_idx), (uint32_t *) &data, sizeof(data))) {
-                ERROR("Failed to write pairing info to HomeKit storage");
-                return -1;
-            }
-
-            memset(&data, 0, sizeof(data));
-            if (!spiflash_write(PAIRINGS_ADDR + (sizeof(data) * i), (uint32_t *) &data, sizeof(data))) {
-                ERROR("Failed to update pairing: error erasing old record from HomeKit storage");
-                return -2;
-            }
-
-            return 0;
-        }
+    if (find_record(device_id, &data) == -1)
+        return -1;
+    if (data.permissions == permissions) {
+        INFO("permissions have not changed?");
+        return 0;
     }
-    return -1;
+
+    data.permissions = permissions;
+    return save_pairing(&data);
 }
 
 int homekit_storage_remove_pairing(const char *device_id) {
-    pairing_data_t data;
-    for (int i = 0; i < MAX_PAIRINGS; i++) {
-        spiflash_read(PAIRINGS_ADDR + (sizeof(data) * i), (uint32_t *) &data, sizeof(data));
-        if (memcmp(data.magic, hap_magic, sizeof(data.magic)))
-            continue;
+    return clear_records(device_id, -1);
+}
 
-        if (!memcmp(data.device_id, device_id, sizeof(data.device_id))) {
-            memset(&data, 0, sizeof(data));
-            if (!spiflash_write(PAIRINGS_ADDR + (sizeof(data) * i), (uint32_t *) &data, sizeof(data))) {
-                ERROR("Failed to remove pairing from HomeKit storage");
-                return -2;
-            }
+int homekit_storage_reset_pairing_data() {
+    INFO("Removing all pairings");
 
-            return 0;
-        }
-    }
-    return 0;
+    int r = clear_records(NULL, -1);
+    // Nobody is paired now: the safe moment to make the space usable again.
+    if (!r)
+        compact_data();
+    return r;
 }
 
 
 int homekit_storage_find_pairing(const char *device_id, pairing_t *pairing) {
     pairing_data_t data;
-    for (int i = 0; i < MAX_PAIRINGS; i++) {
-        spiflash_read(PAIRINGS_ADDR + (sizeof(data) * i), (uint32_t *) &data, sizeof(data));
-        if (memcmp(data.magic, hap_magic, sizeof(data.magic)))
-            continue;
+    int i = find_record(device_id, &data);
+    if (i == -1)
+        return -1;
 
-        if (!memcmp(data.device_id, device_id, sizeof(data.device_id))) {
-            crypto_ed25519_init(&pairing->device_key);
-            int r = crypto_ed25519_import_public_key(&pairing->device_key, data.device_public_key, sizeof(data.device_public_key));
-            if (r) {
-                ERROR("Failed to import device public key (code %d)", r);
-                return -2;
-            }
-
-            pairing->id = i;
-            memcpy(pairing->device_id, data.device_id, DEVICE_ID_SIZE);
-            pairing->device_id[DEVICE_ID_SIZE] = 0;
-            pairing->permissions = data.permissions;
-
-            return 0;
-        }
+    crypto_ed25519_init(&pairing->device_key);
+    int r = crypto_ed25519_import_public_key(&pairing->device_key, data.device_public_key, sizeof(data.device_public_key));
+    if (r) {
+        ERROR("Failed to import device public key (code %d)", r);
+        return -2;
     }
 
-    return -1;
+    pairing->id = i;
+    memcpy(pairing->device_id, data.device_id, DEVICE_ID_SIZE);
+    pairing->device_id[DEVICE_ID_SIZE] = 0;
+    pairing->permissions = data.permissions;
+
+    return 0;
 }
 
 
