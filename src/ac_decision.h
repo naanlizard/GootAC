@@ -1,4 +1,5 @@
 #pragma once
+#include <math.h>
 #include <stdint.h>
 
 // Pure decision core: HomeKit-targeted state plus room temperature in, what to
@@ -120,3 +121,85 @@ bool comp_gate_admit(CompGateState& st, uint8_t sig, bool user_write, uint32_t n
 
 // An IR/panel transition is a compressor transition: record it and restart the dwell.
 void comp_gate_observe_external(CompGateState& st, uint8_t sig, uint32_t now_ms);
+
+// --- Command tracking: a command counts only once the AC reports it ---
+
+// The registers a SET commands and the settings packet reports. Never the fan
+// or vane: some heads echo another fan token than the one commanded.
+struct AcSetting {
+  bool    power = false;
+  uint8_t mode  = MODE_IDX_HEAT;
+  float   temp  = 0.0f;  // NAN matches any setpoint
+};
+
+// Compares only what `cmd` commands: OFF carries no mode, FAN and DRY no setpoint.
+bool same_setting(const AcSetting& cmd, const AcSetting& report);
+
+enum CommandState : uint8_t {
+  CMD_NONE,     // nothing sent since boot
+  CMD_SETTLED,  // confirmed, or given up for a press on the remote
+  CMD_PENDING,  // not confirmed yet
+  CMD_DUE,      // still not confirmed, and a fresh report asks for a repeat
+};
+
+struct CommandTrack {
+  AcSetting last;               // newest report
+  AcSetting sent;               // newest command, or the press that replaced it
+  AcSetting prev;               // what the AC may still report while `sent` is pending
+  uint32_t  since = 0;          // when `sent` last went out
+  uint8_t   repeats = 0;
+  CommandState state = CMD_NONE;
+  bool      seen = false;       // a report arrived since boot
+  bool      cold = false;       // the AC may be restarting too: adopt nothing yet
+
+  bool pending() const { return state >= CMD_PENDING; }
+};
+
+// A head that restarts itself after a power cut may change state in this time.
+constexpr uint32_t COLD_BOOT_MS = 60000;
+
+enum AcReport : uint8_t { REPORT_STEADY, REPORT_CONFIRMED, REPORT_EXTERNAL };
+
+// Call for every SET, repeats included.
+void track_command(CommandTrack& t, const AcSetting& cmd, uint32_t now_ms);
+// Call for every settings packet, changed or not.
+AcReport track_report(CommandTrack& t, const AcSetting& report, uint32_t now_ms);
+// Send even if the decision did not change.
+bool track_wants_send(const CommandTrack& t);
+// A repeat waits for a fresh report: ask the AC for one now.
+bool track_wants_report(const CommandTrack& t, uint32_t now_ms);
+// The AC ignored the command and every quick repeat.
+bool track_fault(const CommandTrack& t, uint32_t now_ms);
+
+// An implausible room reading keeps the last good one this long.
+constexpr uint32_t ROOM_HOLD_MS = 600000;
+struct RoomHold {
+  float    good = NAN;
+  uint32_t at = 0;
+};
+// NAN = nothing plausible since boot yet, 0 = unknown.
+float hold_room(RoomHold& h, float raw, float lo, float hi, uint32_t now_ms);
+
+// Whether a pushed reading still counts. Once stale it stays stale until the next
+// push sets `fresh` again: after 49.7 days millis() wraps and its age looks new.
+bool reading_fresh(bool& fresh, uint32_t age_ms, uint32_t max_age_ms);
+
+struct ControlState {
+  DecisionState decision;
+  CompGateState gate;
+  CommandTrack  track;
+  RoomHold      room;
+};
+
+// Lives in RTC memory, which survives every reset except a power cut.
+struct BootRecord { uint32_t data; uint32_t check; };
+BootRecord boot_record(const CommandTrack& t);
+void control_boot(ControlState& s, bool power_on, const BootRecord& rec);
+
+enum StepResult : uint8_t { STEP_WAIT, STEP_DEFERRED, STEP_APPLY };
+// One control tick: decision plus compressor gate. Only STEP_APPLY may command.
+StepResult control_step(ControlState& s, const DecisionInput& in, bool user_write,
+                        DecisionOutput& out);
+// One settings packet. On REPORT_EXTERNAL the saved target follows the remote.
+AcReport control_report(ControlState& s, const AcSetting& report, uint32_t now_ms,
+                        uint8_t& active, uint8_t& target_mode, uint8_t& dehumidifier);

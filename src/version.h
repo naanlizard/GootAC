@@ -6,4 +6,4 @@
 #endif
 
 // Digits and dots only: manage.py compares it as a number and HomeKit shows it.
-#define FW_VERSION "1.49"
+#define FW_VERSION "1.50"

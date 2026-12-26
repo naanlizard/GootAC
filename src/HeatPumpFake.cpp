@@ -2,12 +2,8 @@
 // Class declaration in HeatPump.h is unchanged; only this .cpp replaces
 // HeatPump.cpp via the d1_mini_fake PlatformIO env's src_filter.
 //
-// Private-member access trick: ac_controller.cpp calls hp->wasExternalUpdate()
-// which is inline in HeatPump.h and reads the private bool. To make the fake
-// drive that flag without touching the header, the inject free functions set
-// file-static "pending" flags that the class method bodies (which CAN read
-// private members because they are member functions) act on the next loop()
-// or update().
+// The inject free functions cannot reach the private members, so they set
+// file-static "pending" values that loop() applies.
 
 #include "HeatPump.h"
 #include "HeatPumpFake.h"
@@ -28,7 +24,8 @@ static bool s_updatePending = false;
 static unsigned long s_updateAckDeadlineMs = 0;
 
 // Injection seams (set by gootac_fake_*; consumed by HeatPump method bodies)
-static bool s_pendingExternalFlag = false;
+static bool s_pendingExternal = false;
+static heatpumpSettings s_pendingExternalValue;
 static bool s_pendingRoomTemp = false;
 static float s_pendingRoomTempValue = 0.0f;
 
@@ -64,25 +61,18 @@ HeatPump::HeatPump() {
   infoMode = 0;
   lastRecv = 0;
   connected = false;
-  autoUpdate = false;
   firstRun = true;
   tempMode = false;
-  externalUpdate = false;
-  _externalUpdateOccurred = false;
   wideVaneAdj = false;
 
-  onConnectCallback = nullptr;
   settingsChangedCallback = nullptr;
   statusChangedCallback = nullptr;
-  packetCallback = nullptr;
-  roomTempChangedCallback = nullptr;
 }
 
 bool HeatPump::connect(HardwareSerial *serial) {
   _HardSerial = serial;
   connected = true;
   g_instance = this;
-  if (onConnectCallback) onConnectCallback();
   if (settingsChangedCallback) settingsChangedCallback();
   if (statusChangedCallback) statusChangedCallback(currentStatus);
   s_lastRoomTempDriftMs = millis();
@@ -90,58 +80,26 @@ bool HeatPump::connect(HardwareSerial *serial) {
   return true;
 }
 
-bool HeatPump::connect(HardwareSerial *serial, bool /*retry*/) {
-  return connect(serial);
-}
-
 bool HeatPump::update() {
-  // If an inject helper queued an external-flag, set it now (we are inside a
-  // member function, so private members are accessible).
-  if (s_pendingExternalFlag) {
-    _externalUpdateOccurred = true;
-    s_pendingExternalFlag = false;
-  }
   s_updatePending = true;
   s_updateAckDeadlineMs = millis() + ACK_LATENCY_MS;
   return true;
 }
 
-bool HeatPump::updateInFlight() { return s_updatePending; }
-
-void HeatPump::sync(byte /*packetType*/) {
-  if (settingsChangedCallback) settingsChangedCallback();
-  if (statusChangedCallback) statusChangedCallback(currentStatus);
-}
-
-void HeatPump::enableExternalUpdate() { externalUpdate = true; }
-void HeatPump::enableAutoUpdate() { autoUpdate = true; }
-void HeatPump::disableAutoUpdate() { autoUpdate = false; }
+void HeatPump::requestSettings() {}
 
 heatpumpSettings HeatPump::getSettings() { return currentSettings; }
 heatpumpSettings HeatPump::getWantedSettings() { return wantedSettings; }
 
-void HeatPump::setSettings(heatpumpSettings settings) {
-  wantedSettings = settings;
-}
-
 void HeatPump::setPowerSetting(bool setting) {
   wantedSettings.power = setting ? "ON" : "OFF";
-}
-
-void HeatPump::setPowerSetting(const char *setting) {
-  if (setting) wantedSettings.power = setting;
 }
 
 bool HeatPump::getPowerSettingBool() {
   return currentSettings.power && strcmp(currentSettings.power, "ON") == 0;
 }
 
-const char *HeatPump::getPowerSetting() { return currentSettings.power; }
 const char *HeatPump::getModeSetting() { return currentSettings.mode; }
-
-void HeatPump::setModeSetting(const char *setting) {
-  if (setting) wantedSettings.mode = setting;
-}
 
 void HeatPump::setModeIndex(uint8_t modeIndex) {
   if (modeIndex < sizeof(MODE_MAP) / sizeof(MODE_MAP[0])) {
@@ -149,7 +107,6 @@ void HeatPump::setModeIndex(uint8_t modeIndex) {
   }
 }
 
-float HeatPump::getTemperature() { return currentSettings.temperature; }
 void HeatPump::setTemperature(float setting) {
   // Mirror the real driver's half-degree quantize/clamp so the fake env
   // exercises the same grid behavior.
@@ -157,69 +114,26 @@ void HeatPump::setTemperature(float setting) {
   wantedSettings.temperature = setting < 10 ? 10 : (setting > 31 ? 31 : setting);
 }
 
-void HeatPump::setRemoteTemperature(float /*setting*/) { /* no-op */ }
-
-const char *HeatPump::getFanSpeed() { return currentSettings.fan; }
-void HeatPump::setFanSpeed(const char *setting) {
-  if (setting) wantedSettings.fan = setting;
-}
 void HeatPump::setFanSpeedIndex(uint8_t fanIndex) {
   if (fanIndex < sizeof(FAN_MAP) / sizeof(FAN_MAP[0])) {
     wantedSettings.fan = FAN_MAP[fanIndex];
   }
 }
 
-const char *HeatPump::getVaneSetting() { return currentSettings.vane; }
-void HeatPump::setVaneSetting(const char *setting) {
-  if (setting) wantedSettings.vane = setting;
-}
 void HeatPump::setVaneIndex(uint8_t vaneIndex) {
   if (vaneIndex < sizeof(VANE_MAP) / sizeof(VANE_MAP[0])) {
     wantedSettings.vane = VANE_MAP[vaneIndex];
   }
 }
 
-const char *HeatPump::getWideVaneSetting() { return currentSettings.wideVane; }
-void HeatPump::setWideVaneSetting(const char *setting) {
-  if (setting) wantedSettings.wideVane = setting;
-}
-void HeatPump::setWideVaneIndex(uint8_t wideVaneIndex) {
-  if (wideVaneIndex < sizeof(WIDEVANE_MAP) / sizeof(WIDEVANE_MAP[0])) {
-    wantedSettings.wideVane = WIDEVANE_MAP[wideVaneIndex];
-  }
-}
-
-bool HeatPump::getIseeBool() { return currentSettings.iSee; }
-
 heatpumpStatus HeatPump::getStatus() { return currentStatus; }
 float HeatPump::getRoomTemperature() { return currentStatus.roomTemperature; }
-bool HeatPump::getOperating() { return currentStatus.operating; }
-
-float HeatPump::FahrenheitToCelsius(int tempF) {
-  return (tempF - 32.0f) * 5.0f / 9.0f;
-}
-int HeatPump::CelsiusToFahrenheit(float tempC) {
-  return (int)(tempC * 9.0f / 5.0f + 32.0f);
-}
-
-void HeatPump::setOnConnectCallback(ON_CONNECT_CALLBACK_SIGNATURE) {
-  this->onConnectCallback = onConnectCallback;
-}
 void HeatPump::setSettingsChangedCallback(SETTINGS_CHANGED_CALLBACK_SIGNATURE) {
   this->settingsChangedCallback = settingsChangedCallback;
 }
 void HeatPump::setStatusChangedCallback(STATUS_CHANGED_CALLBACK_SIGNATURE) {
   this->statusChangedCallback = statusChangedCallback;
 }
-void HeatPump::setPacketCallback(PACKET_CALLBACK_SIGNATURE) {
-  this->packetCallback = packetCallback;
-}
-void HeatPump::setRoomTempChangedCallback(ROOM_TEMP_CHANGED_CALLBACK_SIGNATURE) {
-  this->roomTempChangedCallback = roomTempChangedCallback;
-}
-
-void HeatPump::sendCustomPacket(byte * /*data*/, int /*len*/) { /* no-op */ }
-
 void HeatPump::loop() {
   if (!connected) return;
   unsigned long now = millis();
@@ -230,24 +144,23 @@ void HeatPump::loop() {
     s_pendingRoomTemp = false;
     s_lastNotifiedRoomTemp = currentStatus.roomTemperature;
     if (statusChangedCallback) statusChangedCallback(currentStatus);
-    if (roomTempChangedCallback)
-      roomTempChangedCallback(currentStatus.roomTemperature);
+  }
+
+  // Apply a pending remote press (from /fake/external).
+  if (s_pendingExternal) {
+    currentSettings = s_pendingExternalValue;
+    s_pendingExternal = false;
+    if (settingsChangedCallback) settingsChangedCallback();
   }
 
   // Ack pending update after ACK_LATENCY_MS.
   if (s_updatePending && (long)(now - s_updateAckDeadlineMs) >= 0) {
     s_updatePending = false;
-    bool changed = (currentSettings.power != wantedSettings.power) ||
-                   (currentSettings.mode != wantedSettings.mode) ||
-                   (currentSettings.temperature != wantedSettings.temperature) ||
-                   (currentSettings.fan != wantedSettings.fan) ||
-                   (currentSettings.vane != wantedSettings.vane) ||
-                   (currentSettings.wideVane != wantedSettings.wideVane);
     currentSettings = wantedSettings;
     currentStatus.operating =
         currentSettings.power && strcmp(currentSettings.power, "ON") == 0 &&
         currentSettings.mode && strcmp(currentSettings.mode, "FAN") != 0;
-    if (changed && settingsChangedCallback) settingsChangedCallback();
+    if (settingsChangedCallback) settingsChangedCallback();
     if (statusChangedCallback) statusChangedCallback(currentStatus);
   }
 
@@ -256,6 +169,8 @@ void HeatPump::loop() {
   if (elapsedMs >= 1000) {
     float seconds = elapsedMs / 1000.0f;
     s_lastRoomTempDriftMs = now;
+    // The real driver reports every settings poll, changed or not.
+    if (settingsChangedCallback) settingsChangedCallback();
     float rate = 0.0f;
     float target = currentStatus.roomTemperature;
     bool poweredOn = currentSettings.power &&
@@ -286,8 +201,6 @@ void HeatPump::loop() {
         fabsf(currentStatus.roomTemperature - s_lastNotifiedRoomTemp) >= 0.1f) {
       s_lastNotifiedRoomTemp = currentStatus.roomTemperature;
       if (statusChangedCallback) statusChangedCallback(currentStatus);
-      if (roomTempChangedCallback)
-        roomTempChangedCallback(currentStatus.roomTemperature);
     }
   }
 }
@@ -308,10 +221,8 @@ void gootac_fake_inject_external(const char *power, const char *mode,
       }
   }
   if (temperature > 0) s.temperature = temperature;
-  g_instance->setSettings(s);
-  // Mark the next update() as external-origin so wasExternalUpdate() trips.
-  s_pendingExternalFlag = true;
-  g_instance->update();
+  s_pendingExternalValue = s;
+  s_pendingExternal = true;
 }
 
 void gootac_fake_force_room_temperature(float t) {

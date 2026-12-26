@@ -9,6 +9,7 @@ test_decide: test_decide.cpp ../src/ac_decision.cpp ../src/ac_decision.h
 .PHONY: run clean check-ref
 run: check-ref test_decide
 	./test_decide
+	$(MAKE) -C control run
 
 # The oracle's step-down machinery (only — see the decide_reference note in
 # test_decide.cpp) descends from ref_extract_a805f40.txt. Re-extract from git
@@ -25,3 +26,4 @@ check-ref:
 
 clean:
 	rm -f test_decide
+	$(MAKE) -C control clean

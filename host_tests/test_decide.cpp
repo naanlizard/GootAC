@@ -674,6 +674,12 @@ static void group_n_humidity_latch() {
   CHECK(tick(71.0f).power);
   CHECK(tick(66.0f).power);          // 65..70 is the new hold band
   CHECK(!tick(64.9f).power);
+
+  // Once stale, a reading stays stale: its age starts again when millis() wraps.
+  bool fresh = true;
+  CHECK(reading_fresh(fresh, 900000, 900000));
+  CHECK(!reading_fresh(fresh, 900001, 900000));
+  CHECK(!reading_fresh(fresh, 60000, 900000));
 }
 
 // Group H - where calls drive the room, by range width. Every expected value

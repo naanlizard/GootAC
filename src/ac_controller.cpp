@@ -46,28 +46,29 @@ static const char *STATE_FILE = "/target_state.bin";
 
 // Decision core (mode/setpoint/fan logic + tuning constants) lives in
 // ac_decision.h/.cpp so the host test harness can exercise it. These statics
-// are the controller's single cross-tick DecisionState plus the last outputs,
+// are the controller's single cross-tick ControlState plus the last outputs,
 // kept for /metrics.
-static DecisionState  g_decision_state;
+static ControlState   g_ctl;
 static DecisionOutput g_last_decision;
-
-static CompGateState g_comp_gate;
 static bool g_comp_deferred = false;   // last tick deferred a signature change; for /metrics
 
-// MODE_MAP index for a reported mode string; -1 for anything unrecognized.
-static int8_t mode_index_from_str(const char *mode) {
-  for (int8_t i = 0; i < 5; i++)
-    if (mode && strcmp(mode, hp->MODE_MAP[i]) == 0) return i;
-  return -1;
+// An unknown mode maps to AUTO so the compressor gate stays conservative.
+static AcSetting to_setting(const heatpumpSettings &s) {
+  AcSetting out;
+  out.power = s.power && strcmp(s.power, "ON") == 0;
+  out.mode = MODE_IDX_AUTO;
+  for (uint8_t i = 0; i < 5; i++)
+    if (s.mode && strcmp(s.mode, hp->MODE_MAP[i]) == 0) out.mode = i;
+  out.temp = s.temperature;
+  return out;
 }
 
-// Signature of what the hardware reports right now. Unknown mode maps to the
-// AUTO class so the gate stays conservative on anything unrecognized.
-static uint8_t hw_comp_sig() {
-  heatpumpSettings s = hp->getSettings();
-  bool on = s.power && strcmp(s.power, "ON") == 0;
-  int8_t idx = mode_index_from_str(s.mode);
-  return comp_sig(on, idx < 0 ? MODE_IDX_AUTO : (uint8_t)idx);
+// In 4-byte blocks: the bootloader keeps its update command in blocks 0-31.
+static constexpr uint32_t BOOT_RECORD_BLOCK = 32;
+
+static void store_boot_record() {
+  BootRecord rec = boot_record(g_ctl.track);
+  ESP.rtcUserMemoryWrite(BOOT_RECORD_BLOCK, (uint32_t *)&rec, sizeof(rec));
 }
 
 // Sum of the struct bytes ahead of the trailing uint32 checksum field.
@@ -254,19 +255,17 @@ void load_target_state() {
 // client's own value is already queued here, so a correction must go out later.
 static bool pending_threshold_renotify = false;
 
-// Externally supplied indoor humidity. 0 = nothing has ever been reported;
-// millis() 0 is otherwise indistinguishable from a stale entry, so the sentinel
-// lives in the timestamp being zero AND g_humidity_seen being false.
+// Externally supplied indoor humidity. g_humidity_at 0 = nothing reported yet.
 static float         g_humidity_pct = 0.0f;
 static unsigned long g_humidity_at = 0;
-static bool          g_humidity_seen = false;
+static bool          g_humidity_fresh = false;
 static constexpr unsigned long HUMIDITY_STALE_MS = 15UL * 60UL * 1000UL;
 
 void ac_controller_report_humidity(float percent) {
   if (percent < 0.0f || percent > 100.0f) return;
   g_humidity_pct = percent;
   g_humidity_at = millis();
-  g_humidity_seen = true;
+  g_humidity_fresh = true;
   // TRACE, not INFO: a push every few minutes at INFO would rotate the log as
   // fast as the statusByte3 line it would sit next to. /metrics carries it.
   char buf[10];
@@ -282,8 +281,8 @@ void ac_controller_report_humidity(float percent) {
 // False once the feed goes quiet, so a HomePod automation that breaks silently
 // cannot pin a control decision to a reading from hours ago.
 bool ac_controller_humidity_fresh(float& percent_out) {
-  if (!g_humidity_seen) return false;
-  if (millis() - g_humidity_at > HUMIDITY_STALE_MS) return false;
+  if (!reading_fresh(g_humidity_fresh, millis() - g_humidity_at, HUMIDITY_STALE_MS))
+    return false;
   percent_out = g_humidity_pct;
   return true;
 }
@@ -308,7 +307,6 @@ static void enforce_threshold_gap(ThresholdAuthority who) {
 }
 
 static bool pending_update = false;
-static bool pending_sync_request = false;
 
 // Timing and guards
 static unsigned long lastInteractionTime = 0;
@@ -411,6 +409,31 @@ void set_dehumidifier_threshold(homekit_value_t value) {
 // Initialization & Loop
 // ----------------------------------------------------
 
+static void publish(homekit_characteristic_t &cha, uint8_t value) {
+  if (cha.value.uint8_value == value) return;
+  cha.value.uint8_value = value;
+  homekit_characteristic_notify(&cha, cha.value);
+}
+
+static void on_settings_report() {
+  const AcReport kind =
+      control_report(g_ctl, to_setting(hp->getSettings()), millis(),
+                     currentState.active, currentState.target_mode,
+                     currentState.dehumidifier);
+  store_boot_record();
+
+  if (kind == REPORT_CONFIRMED) {
+    GLOG_TRACE("MITSUBISHI", "Command confirmed by the AC");
+  } else if (kind == REPORT_EXTERNAL) {
+    GLOG_INFO("MITSUBISHI", "External interaction detected! Syncing Intent...");
+    publish(cha_ac_active, currentState.active);
+    publish(cha_ac_target_state, currentState.target_mode);
+    publish(cha_dehumidifier_active, currentState.dehumidifier);
+    save_target_state();
+  }
+  ac_controller_sync_from_ac();
+}
+
 void ac_controller_init(HeatPump *heatPumpInstance) {
   hp = heatPumpInstance;
 
@@ -437,18 +460,24 @@ void ac_controller_init(HeatPump *heatPumpInstance) {
   cha_dehumidifier_active.setter = set_dehumidifier_active;
   cha_dehumidifier_threshold.setter = set_dehumidifier_threshold;
 
-  // Enable IR remote change detection in the library
-  hp->enableExternalUpdate();
+  BootRecord rec = {0, 0};
+  ESP.rtcUserMemoryRead(BOOT_RECORD_BLOCK, (uint32_t *)&rec, sizeof(rec));
+  const uint32_t reason = ESP.getResetInfoPtr()->reason;
+  control_boot(g_ctl, reason == REASON_DEFAULT_RST || reason == REASON_EXT_SYS_RST, rec);
+  if (g_ctl.track.cold) GLOG_INFO("SYS", "Boot: the saved setting goes to the AC");
+  else GLOG_INFO("SYS", "Boot: comparing the AC with its last known state");
+  store_boot_record();
 
   // Set library callbacks for reactive updates
-  hp->setSettingsChangedCallback([]() { 
-    ac_controller_sync_from_ac(); 
-  });
-  
+  hp->setSettingsChangedCallback(on_settings_report);
+
   hp->setStatusChangedCallback([](heatpumpStatus status) {
     ac_controller_sync_from_ac();
   });
+}
 
+// Needs a Wi-Fi connection: the HomeKit server announces itself over mDNS.
+void ac_controller_start_homekit() {
   homekit_ac_apply_humidity_gate();
   GLOG_INFO("SYS", "Target-humidity slider: %s",
             device_has_humidity_feed() ? "published" : "gated off (no HUMIDITY_UNITS match)");
@@ -465,39 +494,33 @@ void update_physical_ac() {
   din.heat_threshold = currentState.heating_threshold;
   din.cool_threshold = currentState.cooling_threshold;
   din.dehumidify = (currentState.dehumidifier == 1);
-  din.room_temp = hp->getRoomTemperature();
   din.now_ms = millis();
+  din.room_temp = hold_room(g_ctl.room, hp->getRoomTemperature(),
+                            MIN_VALID_ROOM_TEMP_C, MAX_VALID_ROOM_TEMP_C, din.now_ms);
   // humidity_fresh leaves the out-param untouched when stale; 0 = unknown.
   float hum = 0.0f;
   ac_controller_humidity_fresh(hum);
   din.humidity_pct = hum;
   din.humidity_threshold = currentState.humidity_threshold;
 
-  const DecisionOutput dout = ac_decide(din, g_decision_state);
+  DecisionOutput dout;
+  const StepResult step = control_step(g_ctl, din, pending_update, dout);
+  if (step == STEP_WAIT) return;
   g_last_decision = dout;
 
-  // Compressor gate: seed once from the library's view (self-corrects via the
-  // external-sync observe within one settings poll; boot counts as a transition
-  // so a crash loop cannot bypass the dwell), then admit or defer. Deferral
-  // sends nothing; the unit holds its last commanded state.
-  if (g_comp_gate.sig == COMP_SIG_NONE) {
-    g_comp_gate.sig = hw_comp_sig();
-    g_comp_gate.since = din.now_ms;
+  // Deferral sends nothing; the unit holds its last commanded state.
+  if (step == STEP_DEFERRED) {
+    if (!g_comp_deferred)
+      GLOG_INFO("MITSUBISHI", "Compressor gate: deferring sig %u -> %u (%us into dwell)",
+                g_ctl.gate.sig, comp_sig(dout.power, dout.mode),
+                (unsigned)((din.now_ms - g_ctl.gate.since) / 1000));
+    g_comp_deferred = true;
+    return;
   }
-  {
-    uint8_t sig = comp_sig(dout.power, dout.mode);
-    if (!comp_gate_admit(g_comp_gate, sig, pending_update, din.now_ms)) {
-      if (!g_comp_deferred)
-        GLOG_INFO("MITSUBISHI", "Compressor gate: deferring sig %u -> %u (%us into dwell)",
-                  g_comp_gate.sig, sig,
-                  (unsigned)((din.now_ms - g_comp_gate.since) / 1000));
-      g_comp_deferred = true;
-      return;
-    }
-    if (g_comp_deferred)
-      GLOG_INFO("MITSUBISHI", "Compressor gate: dwell over, applying sig %u", sig);
-    g_comp_deferred = false;
-  }
+  if (g_comp_deferred)
+    GLOG_INFO("MITSUBISHI", "Compressor gate: dwell over, applying sig %u",
+              comp_sig(dout.power, dout.mode));
+  g_comp_deferred = false;
 
   bool hpPower = dout.power;
   uint8_t hpMode = dout.mode; // Library Index: 0:HEAT, 1:DRY, 2:COOL, 3:FAN, 4:AUTO
@@ -538,7 +561,7 @@ void update_physical_ac() {
     }
   }
 
-  const char *prev_fan = hp->getWantedSettings().fan;
+  const heatpumpSettings before = hp->getWantedSettings();
 
   // Identify Override
   if (identify_active) {
@@ -551,9 +574,7 @@ void update_physical_ac() {
     hp->setFanSpeedIndex(fan_idx);
   }
 
-  bool changed = false;
   bool pu = pending_update;
-  bool fan_changed = (strcmp(prev_fan, hp->getWantedSettings().fan) != 0);
   heatpumpSettings wanted = hp->getWantedSettings();
 
   // --- Physical Hardware Commands ---
@@ -562,7 +583,6 @@ void update_physical_ac() {
     GLOG_INFO("MITSUBISHI", "COMMAND: Power -> %s (Currently: %s, Wanted: %s)", 
               hpPower ? "ON" : "OFF", hp->getPowerSettingBool() ? "ON" : "OFF", wanted.power);
     hp->setPowerSetting(hpPower);
-    changed = true;
   }
   
   if (hpPower) {
@@ -571,7 +591,6 @@ void update_physical_ac() {
        GLOG_INFO("MITSUBISHI", "COMMAND: Mode -> %s (Currently: %s, Wanted: %s)", 
                  hp->MODE_MAP[hpMode], hp->getModeSetting(), wanted.mode);
        hp->setModeIndex(hpMode);
-       changed = true;
     }
     
     // Temp: the library quantizes to the unit's grid; treat as changed only
@@ -585,17 +604,20 @@ void update_physical_ac() {
         char tempBuf[10];
         dtostrf(newTemp, 1, 1, tempBuf);
         GLOG_INFO("MITSUBISHI", "COMMAND: Temp -> %sC", tempBuf);
-        changed = true;
       }
     }
   }
 
-  if (changed || fan_changed || pu) {
+  if (hp->getWantedSettings() != before || pu || track_wants_send(g_ctl.track)) {
     pending_update = false;
-    GLOG_INFO("MITSUBISHI", "Updating physical AC unit...");
+    if (g_ctl.track.state == CMD_DUE)
+      GLOG_WARN("MITSUBISHI", "The AC did not take the last command; repeating");
+    else
+      GLOG_INFO("MITSUBISHI", "Updating physical AC unit...");
     hp->update();
+    track_command(g_ctl.track, to_setting(hp->getWantedSettings()), din.now_ms);
+    store_boot_record();
     if (pu) save_target_state(); // persisted state only changes via HK setters
-    if (changed || fan_changed) pending_sync_request = true;
   }
 }
 
@@ -619,13 +641,7 @@ void ac_controller_loop() {
     if (identify_active && (now - identify_start > 10000)) identify_active = false;
     update_physical_ac();
     lastUpdate = millis();
-
-    // Wait out an in-flight SET: an info request sent before it lands would
-    // read back pre-SET state.
-    if (pending_sync_request && hp && hp->isConnected() && !hp->updateInFlight()) {
-      hp->sync(hp->RQST_PKT_SETTINGS);
-      pending_sync_request = false;
-    }
+    if (track_wants_report(g_ctl.track, lastUpdate)) hp->requestSettings();
   }
 }
 
@@ -633,10 +649,7 @@ void ac_controller_sync_from_ac() {
   if (!hp || !hp->isConnected())
     return;
 
-  bool isExternal = hp->wasExternalUpdate();
-  heatpumpSettings s = hp->getSettings();
-  const bool physOn = s.power && strcmp(s.power, "ON") == 0;
-  const int8_t mode_idx = mode_index_from_str(s.mode);
+  const AcSetting ac = to_setting(hp->getSettings());
 
   // 1. Update Current Temperature (Always)
   float roomTemp = hp->getRoomTemperature();
@@ -657,50 +670,17 @@ void ac_controller_sync_from_ac() {
                minBuf, maxBuf);
   }
 
-  // 2. Handle External Overrides (IR Remote / Physical Buttons)
-  if (isExternal) {
-    GLOG_INFO("MITSUBISHI", "External interaction detected! Syncing Intent...");
-    comp_gate_observe_external(g_comp_gate, hw_comp_sig(), millis());
-
-    // Sync Power -> Active
-    uint8_t physActive = physOn ? 1 : 0;
-    if (currentState.active != physActive) {
-      currentState.active = physActive;
-      cha_ac_active.value.uint8_value = physActive;
-      homekit_characteristic_notify(&cha_ac_active, cha_ac_active.value);
-    }
-
-    // Sync Mode -> Target State
-    // Hardware: HEAT=0, DRY=1, COOL=2, FAN=3, AUTO=4; HomeKit: AUTO=0, HEAT=1, COOL=2.
-    // Only remote-chosen HEAT/COOL/AUTO is user intent: FAN/DRY match the
-    // firmware's own idle band, and Smart Auto never syncs mode back.
-    int8_t hkTargetMode = -1;
-    if (mode_idx == MODE_IDX_HEAT) hkTargetMode = 1;
-    else if (mode_idx == MODE_IDX_COOL) hkTargetMode = 2;
-    else if (mode_idx == MODE_IDX_AUTO) hkTargetMode = 0;
-
-    if (currentState.target_mode != 0 && hkTargetMode >= 0 &&
-        currentState.target_mode != hkTargetMode) {
-      currentState.target_mode = (uint8_t)hkTargetMode;
-      cha_ac_target_state.value.uint8_value = (uint8_t)hkTargetMode;
-      homekit_characteristic_notify(&cha_ac_target_state,
-                                    cha_ac_target_state.value);
-    }
-
-    save_target_state();
-  }
-
-  // 3. Update Current State (The "Status Light" logic)
+  // 2. Update Current State (The "Status Light" logic)
   // 0: INACTIVE, 1: IDLE, 2: HEATING, 3: COOLING
   uint8_t current_state = 0;
 
   if (cha_ac_active.value.uint8_value == 0) {
     current_state = 0; // INACTIVE
-  } else if (!physOn) {
+  } else if (!ac.power) {
     current_state = 1; // IDLE (idle band)
-  } else if (mode_idx == MODE_IDX_HEAT) {
+  } else if (ac.mode == MODE_IDX_HEAT) {
     current_state = 2;
-  } else if (mode_idx == MODE_IDX_COOL) {
+  } else if (ac.mode == MODE_IDX_COOL) {
     current_state = 3;
   } else {
     current_state = 1; // FAN/DRY/AUTO(wait) -> IDLE
@@ -715,35 +695,42 @@ void ac_controller_sync_from_ac() {
                                   cha_ac_current_state.value);
   }
 
-  // 4. Update Dehumidifier Current State (0:Inactive, 1:Idle, 3:Dehumidifying).
+  // 3. Update Dehumidifier Current State (0:Inactive, 1:Idle, 3:Dehumidifying).
   uint8_t dehum_state = 0; // 0 = Inactive (service off)
   if (cha_dehumidifier_active.value.uint8_value == 1)
-    dehum_state = (physOn && mode_idx == MODE_IDX_DRY) ? 3 : 1;
-  if (cha_dehumidifier_current_state.value.uint8_value != dehum_state) {
-    cha_dehumidifier_current_state.value.uint8_value = dehum_state;
-    homekit_characteristic_notify(&cha_dehumidifier_current_state,
-                                  cha_dehumidifier_current_state.value);
-  }
+    dehum_state = (ac.power && ac.mode == MODE_IDX_DRY) ? 3 : 1;
+  publish(cha_dehumidifier_current_state, dehum_state);
 
-  // 5. Update StatusFault on the HeaterCooler service. The AC raises
+  // 4. Update StatusFault on the HeaterCooler service. The AC raises
   // bit 3 of 0x09 status flags when another indoor unit on the same
   // outdoor compressor has requested a conflicting thermal direction
   // (e.g. this unit is set to HEAT while a sibling is in COOL). The
   // indoor unit blinks its red LED in this state. We surface it to
   // HomeKit as a fault so the user sees a warning badge on the tile
-  // instead of silent non-response.
-  uint8_t fault = (hp->getStatus().statusFlags & HP_STATUS_BLOCKED_BY_OTHER) ? 1 : 0;
+  // instead of silent non-response. A command the AC keeps ignoring is a
+  // fault too.
+  const bool blocked = hp->getStatus().statusFlags & HP_STATUS_BLOCKED_BY_OTHER;
+  uint8_t fault = (blocked || track_fault(g_ctl.track, millis())) ? 1 : 0;
   if (cha_ac_status_fault.value.uint8_value != fault) {
     cha_ac_status_fault.value.uint8_value = fault;
     homekit_characteristic_notify(&cha_ac_status_fault,
                                   cha_ac_status_fault.value);
-    if (fault) {
+    if (blocked) {
       GLOG_INFO("MITSUBISHI",
                 "StatusFault: blocked by other unit (multi-zone conflict)");
+    } else if (fault) {
+      GLOG_WARN("MITSUBISHI", "StatusFault: the AC ignores the last command");
     } else {
       GLOG_INFO("MITSUBISHI", "StatusFault: cleared");
     }
   }
+}
+
+bool ac_controller_idle() {
+  const AcSetting &ac = g_ctl.track.last;
+  return !pending_update && !g_ctl.track.pending() &&
+         comp_sig(g_last_decision.power, g_last_decision.mode) == COMP_SIG_IDLE &&
+         comp_sig(ac.power, ac.mode) == COMP_SIG_IDLE;
 }
 
 void ac_controller_identify() {
@@ -844,16 +831,16 @@ void ac_controller_write_metrics(Print& out) {
     m_i(out, F("gootac_fan_target_index"), F("GootAC-commanded fan index into FAN_MAP (0=AUTO, 1=QUIET, 2/3/4/5=25/50/75/100%); NOT the same scale as gootac_actual_fan_speed."), g_last_decision.fan_idx);
     m_f(out, F("gootac_control_delta_celsius"), F("Fan-driving delta: >0 short of the commanded target, <=0 depth past it (idle band: vs its anchor target); 0 when no staircase is running."), g_last_decision.control_delta_c);
     m_b(out, F("gootac_dehumidifier_active"), F("1 if the HomeKit dehumidifier service is targeted on, else 0."), currentState.dehumidifier != 0);
-    m_b(out, F("gootac_dry_latched"), F("1 if the humidity latch is armed (over threshold, held until threshold-5)."), g_decision_state.dry_latched);
+    m_b(out, F("gootac_dry_latched"), F("1 if the humidity latch is armed (over threshold, held until threshold-5)."), g_ctl.decision.dry_latched);
     m_b(out, F("gootac_decided_power"), F("Last decision: 1 if the unit should be powered on."), g_last_decision.power);
     m_i(out, F("gootac_decided_mode_index"), F("Last decision: MODE_MAP index (0 HEAT,1 DRY,2 COOL,3 FAN,4 AUTO); meaningful only when decided power=1."), g_last_decision.mode);
     m_f(out, F("gootac_decided_temp_celsius"), F("Last decision: setpoint in Celsius; not commanded when mode index is 3 or 1."), g_last_decision.temp);
-    m_i(out, F("gootac_call_state"), F("Call state, all modes: -1 uninit, 0 HEAT call, 2 COOL call, 3 idle band."), g_decision_state.call_state);
-    m_i(out, F("gootac_sa_mode"), F("Deprecated alias of gootac_call_state; will be dropped once dashboards migrate."), g_decision_state.call_state);
-    m_i(out, F("gootac_comp_applied_sig"), F("Compressor gate: last applied/observed signature (0 idle, 1 cool-dir, 2 heat, 3 auto, 255 unseeded)."), g_comp_gate.sig);
+    m_i(out, F("gootac_call_state"), F("Call state, all modes: -1 uninit, 0 HEAT call, 2 COOL call, 3 idle band."), g_ctl.decision.call_state);
+    m_i(out, F("gootac_sa_mode"), F("Deprecated alias of gootac_call_state; will be dropped once dashboards migrate."), g_ctl.decision.call_state);
+    m_i(out, F("gootac_comp_applied_sig"), F("Compressor gate: last applied/observed signature (0 idle, 1 cool-dir, 2 heat, 3 auto, 255 unseeded)."), g_ctl.gate.sig);
     m_i(out, F("gootac_comp_decided_sig"), F("Compressor gate: signature of the current decision."), comp_sig(g_last_decision.power, g_last_decision.mode));
     m_b(out, F("gootac_comp_deferred"), F("1 while the gate is holding a decided signature change back."), g_comp_deferred);
-    m_u(out, F("gootac_comp_sig_age_seconds"), F("Seconds since the last applied/observed compressor signature change."), g_comp_gate.sig == COMP_SIG_NONE ? 0 : (uint32_t)((millis() - g_comp_gate.since) / 1000));
+    m_u(out, F("gootac_comp_sig_age_seconds"), F("Seconds since the last applied/observed compressor signature change."), g_ctl.gate.sig == COMP_SIG_NONE ? 0 : (uint32_t)((millis() - g_ctl.gate.since) / 1000));
     m_b(out, F("gootac_ac_filter_dirty"),     F("1 if the AC reports the filter needs cleaning, else 0."),          (st.statusFlags & HP_STATUS_FILTER_DIRTY) != 0);
     m_b(out, F("gootac_ac_defrost_active"),   F("1 if the AC is defrosting, else 0."),                              (st.statusFlags & HP_STATUS_DEFROST) != 0);
     m_b(out, F("gootac_ac_preheat_active"),   F("1 if the AC is preheating, else 0."),                              (st.statusFlags & HP_STATUS_PREHEAT) != 0);
@@ -863,8 +850,8 @@ void ac_controller_write_metrics(Print& out) {
       float h;
       bool fresh = ac_controller_humidity_fresh(h);
       m_b(out, F("gootac_humidity_fresh"), F("1 if an external humidity reading arrived within the staleness window."), fresh);
-      m_f(out, F("gootac_humidity_percent"), F("Externally reported indoor relative humidity; meaningless unless gootac_humidity_fresh is 1."), g_humidity_seen ? g_humidity_pct : 0.0f);
-      m_u(out, F("gootac_humidity_age_seconds"), F("Seconds since the last external humidity report; 0 if none has ever arrived."), g_humidity_seen ? (uint32_t)((millis() - g_humidity_at) / 1000UL) : 0UL);
+      m_f(out, F("gootac_humidity_percent"), F("Externally reported indoor relative humidity; meaningless unless gootac_humidity_fresh is 1."), g_humidity_pct);
+      m_u(out, F("gootac_humidity_age_seconds"), F("Seconds since the last external humidity report; 0 if none has ever arrived."), g_humidity_at ? (uint32_t)((millis() - g_humidity_at) / 1000UL) : 0UL);
       m_f(out, F("gootac_humidity_threshold_percent"), F("Target relative humidity set via HomeKit; arms the DRY latch when exceeded."), currentState.humidity_threshold);
       m_b(out, F("gootac_humidity_slider_exposed"), F("1 if this unit publishes the HomeKit target-humidity slider (DEVICE_NAME in HUMIDITY_UNITS)."), device_has_humidity_feed());
     }
