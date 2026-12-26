@@ -62,11 +62,9 @@ HeatPump::HeatPump() {
   lastSend = 0;
   infoMode = 0;
   lastRecv = millis() - (PACKET_SENT_INTERVAL_MS * 10);
-  autoUpdate = false;
   firstRun = true;
   tempMode = false;
   waitForRead = false;
-  externalUpdate = false;
   wideVaneAdj = false;
   currentStatus = {
       0.0,                             // roomTemperature
@@ -87,12 +85,10 @@ HeatPump::HeatPump() {
 
 // Public Methods //////////////////////////////////////////////////////////////
 
-bool HeatPump::connect(HardwareSerial *serial) { return connect(serial, true); }
-
 // Arms the non-blocking handshake; loop() drives it (settle, CONNECT, ACK,
 // bitrate shift, backoff). Returns true = started, not connected: poll
 // isConnected(). Upstream blocked here up to ~8s.
-bool HeatPump::connect(HardwareSerial *serial, bool retry) {
+bool HeatPump::connect(HardwareSerial *serial) {
   if (serial != NULL) {
     _HardSerial = serial;
   }
@@ -102,12 +98,9 @@ bool HeatPump::connect(HardwareSerial *serial, bool retry) {
   lastRecv = millis();
   GLOG_TRACE("MITSUBISHI", "Connecting to AC physical unit... Rate=%d", bitrate);
   _HardSerial->begin(bitrate, SERIAL_8E1);
-  if (onConnectCallback) {
-    onConnectCallback();
-  }
   connState = CONN_SETTLE;
   connSince = millis();
-  connTriedBothRates = !retry;
+  connTriedBothRates = false;
   return true;
 }
 
@@ -122,7 +115,7 @@ bool HeatPump::update() {
 
 void HeatPump::requestSettings() { infoMode = 0; }
 
-void HeatPump::sync(byte packetType) {
+void HeatPump::sync() {
   if ((!connected) || (millis() - lastRecv > (PACKET_SENT_INTERVAL_MS * 10))) {
     GLOG_TRACE("MITSUBISHI",
                "Connection lost or idle (last recv: %lus ago). Reconnecting...",
@@ -130,15 +123,10 @@ void HeatPump::sync(byte packetType) {
     connect(NULL);
   } else if (canRead()) {
     pollRead();
-  } else if (autoUpdate && !firstRun && wantedSettings != currentSettings &&
-             packetType == PACKET_TYPE_DEFAULT) {
-    GLOG_TRACE("MITSUBISHI", "Drafting auto-update due to setting mismatch");
-    update();
   } else if (canSend(true)) {
     byte packet[PACKET_LEN] = {};
-    createInfoPacket(packet, packetType);
-    GLOG_TRACE("MITSUBISHI", "Polling info (Idx: %d, SubType: 0x%02X)",
-               packetType, packet[5]);
+    createInfoPacket(packet);
+    GLOG_TRACE("MITSUBISHI", "Polling info (SubType: 0x%02X)", packet[5]);
     writePacket(packet, PACKET_LEN);
   }
 }
@@ -214,8 +202,6 @@ void HeatPump::loop() {
     createPacket(packet, wantedSettings);
     // No control bits set = nothing to command. The unit still reacts to such
     // packets (observed: resets its native AUTO-fan state machine), so skip.
-    // NB: if enableAutoUpdate() is ever used, make sure wanted/current cannot
-    // diverge on fields createPacket ignores (iSee) or sync() will spin here.
     if (packet[6] == 0 && packet[7] == 0) {
       GLOG_TRACE("MITSUBISHI", "UPDATE skipped (no pending control bits)");
       updatePending = false;
@@ -245,7 +231,7 @@ void HeatPump::loop() {
   // Heartbeat: sync status/settings at regular intervals
   static unsigned long lastSyncTime = 0;
   if (now - lastSyncTime >= 500) {
-    sync(PACKET_TYPE_DEFAULT);
+    sync();
     lastSyncTime = now;
   }
 
@@ -266,26 +252,11 @@ int HeatPump::pollRead() {
   return packetType;
 }
 
-void HeatPump::enableExternalUpdate() { externalUpdate = true; }
-
-void HeatPump::enableAutoUpdate() { autoUpdate = true; }
-
-void HeatPump::disableAutoUpdate() { autoUpdate = false; }
-
 heatpumpSettings HeatPump::getSettings() { return currentSettings; }
 
 heatpumpSettings HeatPump::getWantedSettings() { return wantedSettings; }
 
 bool HeatPump::isConnected() { return connected; }
-
-void HeatPump::setSettings(heatpumpSettings settings) {
-  setPowerSetting(settings.power);
-  setModeSetting(settings.mode);
-  setTemperature(settings.temperature);
-  setFanSpeed(settings.fan);
-  setVaneSetting(settings.vane);
-  setWideVaneSetting(settings.wideVane);
-}
 
 bool HeatPump::getPowerSettingBool() {
   return currentSettings.power == POWER_MAP[1] ? true : false;
@@ -298,33 +269,7 @@ void HeatPump::setPowerSetting(bool setting) {
   wantedSettings.power = POWER_MAP[setting ? 1 : 0];
 }
 
-const char *HeatPump::getPowerSetting() { return currentSettings.power; }
-
-void HeatPump::setPowerSetting(const char *setting) {
-  if (wantedSettings.power == setting)
-    return;
-  GLOG_TRACE("MITSUBISHI", "Set Power (string): %s", setting);
-  int index = lookupByteMapIndex(POWER_MAP, 2, setting);
-  if (index > -1) {
-    wantedSettings.power = POWER_MAP[index];
-  } else {
-    wantedSettings.power = POWER_MAP[0];
-  }
-}
-
 const char *HeatPump::getModeSetting() { return currentSettings.mode; }
-
-void HeatPump::setModeSetting(const char *setting) {
-  if (wantedSettings.mode == setting)
-    return;
-  GLOG_TRACE("MITSUBISHI", "Set Mode (string): %s", setting);
-  int index = lookupByteMapIndex(MODE_MAP, 5, setting);
-  if (index > -1) {
-    wantedSettings.mode = MODE_MAP[index];
-  } else {
-    wantedSettings.mode = MODE_MAP[0];
-  }
-}
 
 void HeatPump::setModeIndex(uint8_t modeIndex) {
   if (modeIndex < 5) {
@@ -335,8 +280,6 @@ void HeatPump::setModeIndex(uint8_t modeIndex) {
     wantedSettings.mode = MODE_MAP[modeIndex];
   }
 }
-
-float HeatPump::getTemperature() { return currentSettings.temperature; }
 
 void HeatPump::setTemperature(float setting) {
   // Quantize/clamp to the unit's grid before the no-op guard so repeated
@@ -359,50 +302,6 @@ void HeatPump::setTemperature(float setting) {
   wantedSettings.temperature = setting;
 }
 
-void HeatPump::setRemoteTemperature(float setting) {
-  byte packet[PACKET_LEN] = {};
-  for (int i = 0; i < 21; i++) {
-    packet[i] = 0x00;
-  }
-  memcpy_P(packet, HEADER, HEADER_LEN);
-  packet[5] = 0x07;
-  if (setting > 0) {
-    packet[6] = 0x01;
-    setting = setting * 2;
-    setting = round(setting);
-    setting = setting / 2;
-    float temp1 = 3 + ((setting - 10) * 2);
-    packet[7] = (int)temp1;
-    float temp2 = (setting * 2) + 128;
-    packet[8] = (int)temp2;
-  } else {
-    packet[6] = 0x00;
-    packet[8] = 0x80; // MHK1 send 80, even though it could be 00, since
-                      // ControlByte is 00
-  }
-  // add the checksum
-  byte chkSum = checkSum(packet, 21);
-  packet[21] = chkSum;
-  while (!canSend(false)) {
-    delay(10);
-  }
-  writePacket(packet, PACKET_LEN);
-}
-
-const char *HeatPump::getFanSpeed() { return currentSettings.fan; }
-
-void HeatPump::setFanSpeed(const char *setting) {
-  if (wantedSettings.fan == setting)
-    return;
-  GLOG_TRACE("MITSUBISHI", "Set Fan Speed (string): %s", setting);
-  int index = lookupByteMapIndex(FAN_MAP, 6, setting);
-  if (index > -1) {
-    wantedSettings.fan = FAN_MAP[index];
-  } else {
-    wantedSettings.fan = FAN_MAP[0];
-  }
-}
-
 void HeatPump::setFanSpeedIndex(uint8_t fanIndex) {
   if (fanIndex < 6) {
     if (wantedSettings.fan == FAN_MAP[fanIndex])
@@ -410,20 +309,6 @@ void HeatPump::setFanSpeedIndex(uint8_t fanIndex) {
     GLOG_TRACE("MITSUBISHI", "Set Fan Speed (index): %d (%s)", fanIndex,
                FAN_MAP[fanIndex]);
     wantedSettings.fan = FAN_MAP[fanIndex];
-  }
-}
-
-const char *HeatPump::getVaneSetting() { return currentSettings.vane; }
-
-void HeatPump::setVaneSetting(const char *setting) {
-  if (wantedSettings.vane == setting)
-    return;
-  GLOG_TRACE("MITSUBISHI", "Set Vane (string): %s", setting);
-  int index = lookupByteMapIndex(VANE_MAP, 7, setting);
-  if (index > -1) {
-    wantedSettings.vane = VANE_MAP[index];
-  } else {
-    wantedSettings.vane = VANE_MAP[0];
   }
 }
 
@@ -437,54 +322,9 @@ void HeatPump::setVaneIndex(uint8_t vaneIndex) {
   }
 }
 
-const char *HeatPump::getWideVaneSetting() { return currentSettings.wideVane; }
-
-void HeatPump::setWideVaneSetting(const char *setting) {
-  if (wantedSettings.wideVane == setting)
-    return;
-  GLOG_TRACE("MITSUBISHI", "Set Wide Vane (string): %s", setting);
-  int index = lookupByteMapIndex(WIDEVANE_MAP, 7, setting);
-  if (index > -1) {
-    wantedSettings.wideVane = WIDEVANE_MAP[index];
-  } else {
-    wantedSettings.wideVane = WIDEVANE_MAP[0];
-  }
-}
-
-void HeatPump::setWideVaneIndex(uint8_t wideVaneIndex) {
-  if (wideVaneIndex < 7) {
-    if (wantedSettings.wideVane == WIDEVANE_MAP[wideVaneIndex])
-      return;
-    GLOG_TRACE("MITSUBISHI", "Set Wide Vane (index): %d (%s)", wideVaneIndex,
-               WIDEVANE_MAP[wideVaneIndex]);
-    wantedSettings.wideVane = WIDEVANE_MAP[wideVaneIndex];
-  }
-}
-
-bool HeatPump::getIseeBool() { // no setter yet
-  return currentSettings.iSee;
-}
-
 heatpumpStatus HeatPump::getStatus() { return currentStatus; }
 
 float HeatPump::getRoomTemperature() { return currentStatus.roomTemperature; }
-
-bool HeatPump::getOperating() { return currentStatus.operating; }
-
-float HeatPump::FahrenheitToCelsius(int tempF) {
-  float temp = (tempF - 32) / 1.8;
-  return ((float)round(temp * 2)) / 2; // Round to nearest 0.5C
-}
-
-int HeatPump::CelsiusToFahrenheit(float tempC) {
-  float temp =
-      (tempC * 1.8) + 32; // round up if heat, down if cool or any other mode
-  return (int)(temp + 0.5);
-}
-
-void HeatPump::setOnConnectCallback(ON_CONNECT_CALLBACK_SIGNATURE) {
-  this->onConnectCallback = onConnectCallback;
-}
 
 void HeatPump::setSettingsChangedCallback(SETTINGS_CHANGED_CALLBACK_SIGNATURE) {
   this->settingsChangedCallback = settingsChangedCallback;
@@ -492,40 +332,6 @@ void HeatPump::setSettingsChangedCallback(SETTINGS_CHANGED_CALLBACK_SIGNATURE) {
 
 void HeatPump::setStatusChangedCallback(STATUS_CHANGED_CALLBACK_SIGNATURE) {
   this->statusChangedCallback = statusChangedCallback;
-}
-
-void HeatPump::setPacketCallback(PACKET_CALLBACK_SIGNATURE) {
-  this->packetCallback = packetCallback;
-}
-
-void HeatPump::setRoomTempChangedCallback(
-    ROOM_TEMP_CHANGED_CALLBACK_SIGNATURE) {
-  this->roomTempChangedCallback = roomTempChangedCallback;
-}
-
-// #### WARNING, THE FOLLOWING METHOD CAN F--K YOUR HP UP, USE WISELY ####
-void HeatPump::sendCustomPacket(byte data[], int packetLength) {
-  while (!canSend(false)) {
-    delay(10);
-  }
-
-  packetLength += 2; // +2 for first header byte and checksum
-  packetLength = (packetLength > PACKET_LEN)
-                     ? PACKET_LEN
-                     : packetLength; // ensure we are not exceeding PACKET_LEN
-  byte packet[packetLength];
-  packet[0] = pgm_read_byte(&HEADER[0]); // add first header byte
-
-  // add data
-  for (int i = 0; i < packetLength; i++) {
-    packet[(i + 1)] = data[i];
-  }
-
-  // add checksum
-  byte chkSum = checkSum(packet, (packetLength - 1));
-  packet[(packetLength - 1)] = chkSum;
-
-  writePacket(packet, packetLength);
 }
 
 // Private Methods
@@ -632,22 +438,13 @@ void HeatPump::createPacket(byte *packet, heatpumpSettings settings) {
   packet[21] = chkSum;
 }
 
-void HeatPump::createInfoPacket(byte *packet, byte packetType) {
+void HeatPump::createInfoPacket(byte *packet) {
   // add the header to the packet
   memcpy_P(packet, INFOHEADER, INFOHEADER_LEN);
 
-  // set the mode - settings or room temperature
-  if (packetType != PACKET_TYPE_DEFAULT) {
-    packet[5] = pgm_read_byte(&INFOMODE[packetType]);
-  } else {
-    // request current infoMode, and increment for the next request
-    packet[5] = pgm_read_byte(&INFOMODE[infoMode]);
-    if (infoMode == (INFOMODE_LEN - 1)) {
-      infoMode = 0;
-    } else {
-      infoMode++;
-    }
-  }
+  // request current infoMode, and increment for the next request
+  packet[5] = pgm_read_byte(&INFOMODE[infoMode]);
+  infoMode = (infoMode + 1) % INFOMODE_LEN;
 
   // pad the packet out
   for (int i = 0; i < 15; i++) {
@@ -672,9 +469,6 @@ void HeatPump::writePacket(byte *packet, int length) {
     _HardSerial->write((uint8_t)packet[i]);
   }
 
-  if (packetCallback) {
-    packetCallback(packet, length, (char *)"packetSent");
-  }
   waitForRead = true;
   lastSend = millis();
 }
@@ -779,19 +573,6 @@ int HeatPump::readPacket() {
             pos += snprintf(&hexBuf[pos], 4, "%02X ", data[i]);
           GLOG_TRACE("MITSUBISHI", "READ [%d]: %s", dataLength + 6, hexBuf);
         }
-        if (packetCallback) {
-          byte packet[37]; // we are going to put header[5] and data[32] into
-                           // this, so the whole packet is sent to the callback
-          for (int i = 0; i < INFOHEADER_LEN; i++) {
-            packet[i] = header[i];
-          }
-          for (int i = 0; i < (dataLength + 1);
-               i++) { // must be dataLength+1 to pick up checksum byte
-            packet[(i + 5)] = data[i];
-          }
-          packetCallback(packet, PACKET_LEN, (char *)"packetRecv");
-        }
-
         if (header[1] == 0x62) {
           switch (data[0]) {
           case 0x02: { // setting information
@@ -831,10 +612,9 @@ int HeatPump::readPacket() {
 
             // if this is the first time we have synced with the heatpump, set
             // wantedSettings to receivedSettings
-            if (firstRun || (autoUpdate && externalUpdate)) {
-              if (firstRun)
-                GLOG_INFO("MITSUBISHI",
-                          "Initial sync successful. Settings locked.");
+            if (firstRun) {
+              GLOG_INFO("MITSUBISHI",
+                        "Initial sync successful. Settings locked.");
               wantedSettings = currentSettings;
               firstRun = false;
             }
@@ -865,7 +645,7 @@ int HeatPump::readPacket() {
               receivedStatus.outsideAirTemperature = NAN;
             }
 
-            if ((statusChangedCallback || roomTempChangedCallback) &&
+            if (statusChangedCallback &&
                 (currentStatus.roomTemperature !=
                      receivedStatus.roomTemperature ||
                  currentStatus.outsideAirTemperature !=
@@ -885,14 +665,7 @@ int HeatPump::readPacket() {
               currentStatus.outsideAirTemperature =
                   receivedStatus.outsideAirTemperature;
 
-              if (statusChangedCallback) {
-                statusChangedCallback(currentStatus);
-              }
-
-              if (roomTempChangedCallback) { // this should be deprecated -
-                                             // statusChangedCallback covers it
-                roomTempChangedCallback(currentStatus.roomTemperature);
-              }
+              statusChangedCallback(currentStatus);
             } else {
               currentStatus.roomTemperature = receivedStatus.roomTemperature;
             }

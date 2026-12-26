@@ -98,7 +98,7 @@ Mitsubishi indoor unit
 - `hk_log_bridge.cpp/.h` — RAM ring for the HomeKit library's own logs; only in the `d1_mini_hklog` env, served at `/hklog`
 - `HeatPumpFake.cpp/.h` — hardware-free `HeatPump` implementation for the `d1_mini_fake` diagnostic env (`/fake/*` endpoints)
 - `HeatPump.cpp/.h` — Vendored from [SwiCago/HeatPump](https://github.com/SwiCago/HeatPump) and modified locally. Key changes from upstream:
-  - **Index-based setters** (`setModeIndex`, `setFanSpeedIndex`, `setVaneIndex`, `setWideVaneIndex`) added so `ac_controller.cpp` can set values by numeric index into the public `MODE_MAP`/`FAN_MAP`/`VANE_MAP` arrays, avoiding string comparisons and matching HomeKit's numeric characteristic model.
+  - **Index-based setters** (`setModeIndex`, `setFanSpeedIndex`, `setVaneIndex`) added so `ac_controller.cpp` can set values by numeric index into the public `MODE_MAP`/`FAN_MAP`/`VANE_MAP` arrays, avoiding string comparisons and matching HomeKit's numeric characteristic model.
   - **`getWantedSettings()`** exposes the library's internal `wantedSettings` so the controller can compare desired vs actual state before sending redundant packets to the AC.
   - **`requestSettings()`** makes the next poll ask for the settings packet; every SET does this itself.
   - **The settings callback runs for every settings packet**, changed or not: an unchanged one tells a lost command.

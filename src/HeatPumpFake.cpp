@@ -61,33 +61,23 @@ HeatPump::HeatPump() {
   infoMode = 0;
   lastRecv = 0;
   connected = false;
-  autoUpdate = false;
   firstRun = true;
   tempMode = false;
-  externalUpdate = false;
   wideVaneAdj = false;
 
-  onConnectCallback = nullptr;
   settingsChangedCallback = nullptr;
   statusChangedCallback = nullptr;
-  packetCallback = nullptr;
-  roomTempChangedCallback = nullptr;
 }
 
 bool HeatPump::connect(HardwareSerial *serial) {
   _HardSerial = serial;
   connected = true;
   g_instance = this;
-  if (onConnectCallback) onConnectCallback();
   if (settingsChangedCallback) settingsChangedCallback();
   if (statusChangedCallback) statusChangedCallback(currentStatus);
   s_lastRoomTempDriftMs = millis();
   s_lastNotifiedRoomTemp = currentStatus.roomTemperature;
   return true;
-}
-
-bool HeatPump::connect(HardwareSerial *serial, bool /*retry*/) {
-  return connect(serial);
 }
 
 bool HeatPump::update() {
@@ -98,40 +88,18 @@ bool HeatPump::update() {
 
 void HeatPump::requestSettings() {}
 
-void HeatPump::sync(byte /*packetType*/) {
-  if (settingsChangedCallback) settingsChangedCallback();
-  if (statusChangedCallback) statusChangedCallback(currentStatus);
-}
-
-void HeatPump::enableExternalUpdate() { externalUpdate = true; }
-void HeatPump::enableAutoUpdate() { autoUpdate = true; }
-void HeatPump::disableAutoUpdate() { autoUpdate = false; }
-
 heatpumpSettings HeatPump::getSettings() { return currentSettings; }
 heatpumpSettings HeatPump::getWantedSettings() { return wantedSettings; }
 
-void HeatPump::setSettings(heatpumpSettings settings) {
-  wantedSettings = settings;
-}
-
 void HeatPump::setPowerSetting(bool setting) {
   wantedSettings.power = setting ? "ON" : "OFF";
-}
-
-void HeatPump::setPowerSetting(const char *setting) {
-  if (setting) wantedSettings.power = setting;
 }
 
 bool HeatPump::getPowerSettingBool() {
   return currentSettings.power && strcmp(currentSettings.power, "ON") == 0;
 }
 
-const char *HeatPump::getPowerSetting() { return currentSettings.power; }
 const char *HeatPump::getModeSetting() { return currentSettings.mode; }
-
-void HeatPump::setModeSetting(const char *setting) {
-  if (setting) wantedSettings.mode = setting;
-}
 
 void HeatPump::setModeIndex(uint8_t modeIndex) {
   if (modeIndex < sizeof(MODE_MAP) / sizeof(MODE_MAP[0])) {
@@ -139,7 +107,6 @@ void HeatPump::setModeIndex(uint8_t modeIndex) {
   }
 }
 
-float HeatPump::getTemperature() { return currentSettings.temperature; }
 void HeatPump::setTemperature(float setting) {
   // Mirror the real driver's half-degree quantize/clamp so the fake env
   // exercises the same grid behavior.
@@ -147,69 +114,26 @@ void HeatPump::setTemperature(float setting) {
   wantedSettings.temperature = setting < 10 ? 10 : (setting > 31 ? 31 : setting);
 }
 
-void HeatPump::setRemoteTemperature(float /*setting*/) { /* no-op */ }
-
-const char *HeatPump::getFanSpeed() { return currentSettings.fan; }
-void HeatPump::setFanSpeed(const char *setting) {
-  if (setting) wantedSettings.fan = setting;
-}
 void HeatPump::setFanSpeedIndex(uint8_t fanIndex) {
   if (fanIndex < sizeof(FAN_MAP) / sizeof(FAN_MAP[0])) {
     wantedSettings.fan = FAN_MAP[fanIndex];
   }
 }
 
-const char *HeatPump::getVaneSetting() { return currentSettings.vane; }
-void HeatPump::setVaneSetting(const char *setting) {
-  if (setting) wantedSettings.vane = setting;
-}
 void HeatPump::setVaneIndex(uint8_t vaneIndex) {
   if (vaneIndex < sizeof(VANE_MAP) / sizeof(VANE_MAP[0])) {
     wantedSettings.vane = VANE_MAP[vaneIndex];
   }
 }
 
-const char *HeatPump::getWideVaneSetting() { return currentSettings.wideVane; }
-void HeatPump::setWideVaneSetting(const char *setting) {
-  if (setting) wantedSettings.wideVane = setting;
-}
-void HeatPump::setWideVaneIndex(uint8_t wideVaneIndex) {
-  if (wideVaneIndex < sizeof(WIDEVANE_MAP) / sizeof(WIDEVANE_MAP[0])) {
-    wantedSettings.wideVane = WIDEVANE_MAP[wideVaneIndex];
-  }
-}
-
-bool HeatPump::getIseeBool() { return currentSettings.iSee; }
-
 heatpumpStatus HeatPump::getStatus() { return currentStatus; }
 float HeatPump::getRoomTemperature() { return currentStatus.roomTemperature; }
-bool HeatPump::getOperating() { return currentStatus.operating; }
-
-float HeatPump::FahrenheitToCelsius(int tempF) {
-  return (tempF - 32.0f) * 5.0f / 9.0f;
-}
-int HeatPump::CelsiusToFahrenheit(float tempC) {
-  return (int)(tempC * 9.0f / 5.0f + 32.0f);
-}
-
-void HeatPump::setOnConnectCallback(ON_CONNECT_CALLBACK_SIGNATURE) {
-  this->onConnectCallback = onConnectCallback;
-}
 void HeatPump::setSettingsChangedCallback(SETTINGS_CHANGED_CALLBACK_SIGNATURE) {
   this->settingsChangedCallback = settingsChangedCallback;
 }
 void HeatPump::setStatusChangedCallback(STATUS_CHANGED_CALLBACK_SIGNATURE) {
   this->statusChangedCallback = statusChangedCallback;
 }
-void HeatPump::setPacketCallback(PACKET_CALLBACK_SIGNATURE) {
-  this->packetCallback = packetCallback;
-}
-void HeatPump::setRoomTempChangedCallback(ROOM_TEMP_CHANGED_CALLBACK_SIGNATURE) {
-  this->roomTempChangedCallback = roomTempChangedCallback;
-}
-
-void HeatPump::sendCustomPacket(byte * /*data*/, int /*len*/) { /* no-op */ }
-
 void HeatPump::loop() {
   if (!connected) return;
   unsigned long now = millis();
@@ -220,8 +144,6 @@ void HeatPump::loop() {
     s_pendingRoomTemp = false;
     s_lastNotifiedRoomTemp = currentStatus.roomTemperature;
     if (statusChangedCallback) statusChangedCallback(currentStatus);
-    if (roomTempChangedCallback)
-      roomTempChangedCallback(currentStatus.roomTemperature);
   }
 
   // Apply a pending remote press (from /fake/external).
@@ -279,8 +201,6 @@ void HeatPump::loop() {
         fabsf(currentStatus.roomTemperature - s_lastNotifiedRoomTemp) >= 0.1f) {
       s_lastNotifiedRoomTemp = currentStatus.roomTemperature;
       if (statusChangedCallback) statusChangedCallback(currentStatus);
-      if (roomTempChangedCallback)
-        roomTempChangedCallback(currentStatus.roomTemperature);
     }
   }
 }

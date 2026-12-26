@@ -461,9 +461,6 @@ void ac_controller_init(HeatPump *heatPumpInstance) {
   cha_dehumidifier_active.setter = set_dehumidifier_active;
   cha_dehumidifier_threshold.setter = set_dehumidifier_threshold;
 
-  // Enable IR remote change detection in the library
-  hp->enableExternalUpdate();
-
   BootRecord rec = {0, 0};
   ESP.rtcUserMemoryRead(BOOT_RECORD_BLOCK, (uint32_t *)&rec, sizeof(rec));
   const uint32_t reason = ESP.getResetInfoPtr()->reason;

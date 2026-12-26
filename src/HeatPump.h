@@ -34,27 +34,14 @@
  */
 #ifdef ESP8266
 #include <functional>
-#define ON_CONNECT_CALLBACK_SIGNATURE std::function<void()> onConnectCallback
 #define SETTINGS_CHANGED_CALLBACK_SIGNATURE                                    \
   std::function<void()> settingsChangedCallback
 #define STATUS_CHANGED_CALLBACK_SIGNATURE                                      \
   std::function<void(heatpumpStatus newStatus)> statusChangedCallback
-#define PACKET_CALLBACK_SIGNATURE                                              \
-  std::function<void(byte * packet, unsigned int length,                       \
-                     char *packetDirection)>                                   \
-      packetCallback
-#define ROOM_TEMP_CHANGED_CALLBACK_SIGNATURE                                   \
-  std::function<void(float currentRoomTemperature)> roomTempChangedCallback
 #else
-#define ON_CONNECT_CALLBACK_SIGNATURE void (*onConnectCallback)()
 #define SETTINGS_CHANGED_CALLBACK_SIGNATURE void (*settingsChangedCallback)()
 #define STATUS_CHANGED_CALLBACK_SIGNATURE                                      \
   void (*statusChangedCallback)(heatpumpStatus newStatus)
-#define PACKET_CALLBACK_SIGNATURE                                              \
-  void (*packetCallback)(byte * packet, unsigned int length,                   \
-                         char *packetDirection)
-#define ROOM_TEMP_CHANGED_CALLBACK_SIGNATURE                                   \
-  void (*roomTempChangedCallback)(float currentRoomTemperature)
 #endif
 
 typedef uint8_t byte;
@@ -117,7 +104,6 @@ private:
   static const int PACKET_LEN = 22;
   static const int PACKET_SENT_INTERVAL_MS = 1000;
   static const int PACKET_INFO_INTERVAL_MS = 2000;
-  static const int PACKET_TYPE_DEFAULT = 99;
 
   // Protocol byte tables (CONNECT, HEADER, POWER, MODE, ...) are file-scope
   // PROGMEM arrays in HeatPump.cpp; upstream keeps them as per-instance RAM
@@ -165,10 +151,8 @@ private:
   ConnState connState = CONN_IDLE;
   unsigned long connSince = 0;
   bool connTriedBothRates = false;
-  bool autoUpdate;
   bool firstRun;
   bool tempMode;
-  bool externalUpdate;
   bool wideVaneAdj;
   int bitrate = 2400;
 
@@ -185,15 +169,13 @@ private:
   int pollRead();
   byte checkSum(byte bytes[], int len);
   void createPacket(byte *packet, heatpumpSettings settings);
-  void createInfoPacket(byte *packet, byte packetType);
+  void createInfoPacket(byte *packet);
+  void sync();
   int readPacket();
   void writePacket(byte *packet, int length);
 
-  ON_CONNECT_CALLBACK_SIGNATURE;
   SETTINGS_CHANGED_CALLBACK_SIGNATURE;
   STATUS_CHANGED_CALLBACK_SIGNATURE;
-  PACKET_CALLBACK_SIGNATURE;
-  ROOM_TEMP_CHANGED_CALLBACK_SIGNATURE;
 
 public:
   // Public maps for index-based control in application code
@@ -209,61 +191,28 @@ public:
                                  32, 33, 34, 35, 36, 37, 38, 39, 40, 41};
   const char *TIMER_MODE_MAP[4] = {"NONE", "OFF", "ON", "BOTH"};
 
-  const int RQST_PKT_SETTINGS = 0;
-  const int RQST_PKT_ROOM_TEMP = 1;
-  const int RQST_PKT_TIMERS = 3;
-  const int RQST_PKT_STATUS = 4;
-
   HeatPump();
   bool connect(HardwareSerial *serial);
-  bool connect(HardwareSerial *serial, bool retry);
   bool update();
-  void sync(byte packetType);
   void loop();
-  void enableExternalUpdate();
-  void enableAutoUpdate();
-  void disableAutoUpdate();
 
   heatpumpSettings getSettings();
   heatpumpSettings getWantedSettings();
-  void setSettings(heatpumpSettings settings);
   void setPowerSetting(bool setting);
   bool getPowerSettingBool();
-  const char *getPowerSetting();
-  void setPowerSetting(const char *setting);
   const char *getModeSetting();
-  void setModeSetting(const char *setting);
   void setModeIndex(uint8_t modeIndex);
-  float getTemperature();
   void setTemperature(float setting);
-  void setRemoteTemperature(float setting);
-  const char *getFanSpeed();
-  void setFanSpeed(const char *setting);
   void setFanSpeedIndex(uint8_t fanIndex);
-  const char *getVaneSetting();
-  void setVaneSetting(const char *setting);
   void setVaneIndex(uint8_t vaneIndex);
-  const char *getWideVaneSetting();
-  void setWideVaneSetting(const char *setting);
-  void setWideVaneIndex(uint8_t wideVaneIndex);
-  bool getIseeBool();
 
   heatpumpStatus getStatus();
   float getRoomTemperature();
-  bool getOperating();
   bool isConnected();
   // Makes the next poll ask for the settings packet.
   void requestSettings();
 
-  float FahrenheitToCelsius(int tempF);
-  int CelsiusToFahrenheit(float tempC);
-
-  void setOnConnectCallback(ON_CONNECT_CALLBACK_SIGNATURE);
   void setSettingsChangedCallback(SETTINGS_CHANGED_CALLBACK_SIGNATURE);
   void setStatusChangedCallback(STATUS_CHANGED_CALLBACK_SIGNATURE);
-  void setPacketCallback(PACKET_CALLBACK_SIGNATURE);
-  void setRoomTempChangedCallback(ROOM_TEMP_CHANGED_CALLBACK_SIGNATURE);
-
-  void sendCustomPacket(byte data[], int len);
 };
 #endif
