@@ -255,19 +255,17 @@ void load_target_state() {
 // client's own value is already queued here, so a correction must go out later.
 static bool pending_threshold_renotify = false;
 
-// Externally supplied indoor humidity. 0 = nothing has ever been reported;
-// millis() 0 is otherwise indistinguishable from a stale entry, so the sentinel
-// lives in the timestamp being zero AND g_humidity_seen being false.
+// Externally supplied indoor humidity. g_humidity_at 0 = nothing reported yet.
 static float         g_humidity_pct = 0.0f;
 static unsigned long g_humidity_at = 0;
-static bool          g_humidity_seen = false;
+static bool          g_humidity_fresh = false;
 static constexpr unsigned long HUMIDITY_STALE_MS = 15UL * 60UL * 1000UL;
 
 void ac_controller_report_humidity(float percent) {
   if (percent < 0.0f || percent > 100.0f) return;
   g_humidity_pct = percent;
   g_humidity_at = millis();
-  g_humidity_seen = true;
+  g_humidity_fresh = true;
   // TRACE, not INFO: a push every few minutes at INFO would rotate the log as
   // fast as the statusByte3 line it would sit next to. /metrics carries it.
   char buf[10];
@@ -283,8 +281,8 @@ void ac_controller_report_humidity(float percent) {
 // False once the feed goes quiet, so a HomePod automation that breaks silently
 // cannot pin a control decision to a reading from hours ago.
 bool ac_controller_humidity_fresh(float& percent_out) {
-  if (!g_humidity_seen) return false;
-  if (millis() - g_humidity_at > HUMIDITY_STALE_MS) return false;
+  if (!reading_fresh(g_humidity_fresh, millis() - g_humidity_at, HUMIDITY_STALE_MS))
+    return false;
   percent_out = g_humidity_pct;
   return true;
 }
@@ -852,8 +850,8 @@ void ac_controller_write_metrics(Print& out) {
       float h;
       bool fresh = ac_controller_humidity_fresh(h);
       m_b(out, F("gootac_humidity_fresh"), F("1 if an external humidity reading arrived within the staleness window."), fresh);
-      m_f(out, F("gootac_humidity_percent"), F("Externally reported indoor relative humidity; meaningless unless gootac_humidity_fresh is 1."), g_humidity_seen ? g_humidity_pct : 0.0f);
-      m_u(out, F("gootac_humidity_age_seconds"), F("Seconds since the last external humidity report; 0 if none has ever arrived."), g_humidity_seen ? (uint32_t)((millis() - g_humidity_at) / 1000UL) : 0UL);
+      m_f(out, F("gootac_humidity_percent"), F("Externally reported indoor relative humidity; meaningless unless gootac_humidity_fresh is 1."), g_humidity_pct);
+      m_u(out, F("gootac_humidity_age_seconds"), F("Seconds since the last external humidity report; 0 if none has ever arrived."), g_humidity_at ? (uint32_t)((millis() - g_humidity_at) / 1000UL) : 0UL);
       m_f(out, F("gootac_humidity_threshold_percent"), F("Target relative humidity set via HomeKit; arms the DRY latch when exceeded."), currentState.humidity_threshold);
       m_b(out, F("gootac_humidity_slider_exposed"), F("1 if this unit publishes the HomeKit target-humidity slider (DEVICE_NAME in HUMIDITY_UNITS)."), device_has_humidity_feed());
     }

@@ -180,6 +180,10 @@ struct RoomHold {
 // NAN = nothing plausible since boot yet, 0 = unknown.
 float hold_room(RoomHold& h, float raw, float lo, float hi, uint32_t now_ms);
 
+// Whether a pushed reading still counts. Once stale it stays stale until the next
+// push sets `fresh` again: after 49.7 days millis() wraps and its age looks new.
+bool reading_fresh(bool& fresh, uint32_t age_ms, uint32_t max_age_ms);
+
 struct ControlState {
   DecisionState decision;
   CompGateState gate;

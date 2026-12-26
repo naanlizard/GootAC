@@ -280,6 +280,11 @@ float hold_room(RoomHold& h, float raw, float lo, float hi, uint32_t now_ms) {
   return h.good;
 }
 
+bool reading_fresh(bool& fresh, uint32_t age_ms, uint32_t max_age_ms) {
+  if (age_ms > max_age_ms) fresh = false;
+  return fresh;
+}
+
 static constexpr uint32_t BOOT_RECORD_MAGIC = 0x474F4F54;
 
 static uint32_t pack_setting(const AcSetting& s) { return (s.power ? 0x80u : 0u) | s.mode; }
