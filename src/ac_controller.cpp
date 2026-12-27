@@ -2,6 +2,7 @@
 #include "ac_decision.h"
 #include "homekit_ac.h"
 #include "config.h"
+#include "version.h"
 #include <Arduino.h>
 #include <math.h>
 #include <ESP8266WiFi.h>
@@ -803,6 +804,7 @@ void ac_controller_write_metrics(Print& out) {
   // --- Identity ---
   m_doc(out, F("gootac_info"), F("Firmware/build identity; value is always 1."));
   out.print(F("gootac_info{version=\"")); out.print(F(FW_VERSION));
+  out.print(F("\",commit=\""));           out.print(F(GIT_COMMIT));
   out.print(F("\",device=\""));           out.print(F(DEVICE_NAME));
   out.print(F("\"} 1\n"));
 
